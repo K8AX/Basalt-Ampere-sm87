@@ -145,6 +145,24 @@ add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/b
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
+# host audio frontend (log-mel spectrogram + WAV/FFmpeg decoder)
+add_library(audio_core STATIC
+  src/audio/mel.cpp
+  src/audio/ffmpeg_audio.cpp
+  src/audio/decode.cpp
+  src/audio/amproj.cpp)
+target_include_directories(audio_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(audio_core PUBLIC vision_core model_file platform warnings)
+
+add_library(audio_cuda STATIC
+  src/audio/audio_kernels.cu
+  src/audio/encoder_cuda.cu)
+target_include_directories(audio_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/audio)
+target_link_libraries(audio_cuda PUBLIC audio_core core CUDA::cudart_static cublas_library)
+if(BASALT_MODEL_GEMMA4)
+  target_link_libraries(model_gemma4 PUBLIC audio_cuda)
+endif()
+
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)

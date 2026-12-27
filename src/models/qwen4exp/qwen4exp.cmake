@@ -189,7 +189,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/expert_stream.cpp
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
-if(BASALT_CUDA_CC EQUAL 86)
+if(BASALT_CUDA_CC EQUAL 86 OR BASALT_CUDA_CC EQUAL 87)
   find_path(BASALT_CUTLASS_INCLUDE_DIR cutlass/gemm/device/gemm.h HINTS ENV CUTLASS_PATH PATH_SUFFIXES include)
   if(BASALT_CUTLASS_INCLUDE_DIR)
     set(_projection src/models/qwen4exp/prefill/gemm.cu)

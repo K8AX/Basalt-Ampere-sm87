@@ -2,6 +2,7 @@
 // share these (session_engine.cpp read_beside, a model's paced prefill_chunk).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +44,17 @@ inline void beside_take(int64_t cost) {
     }
     beside_waiting().store(false, std::memory_order_release);
     beside_credit().fetch_sub(cost, std::memory_order_acq_rel);
+}
+
+/// Prompt-token cost of a paced slice (from the Gemma 4 E4B branch).
+inline int64_t beside_slice_cost(int rows, int slice_layers, int total_layers, int64_t pos = 0) {
+    constexpr int64_t kDepthCostScale = 65536, kMaxDepthMultiplier = 16;
+    if (rows <= 0 || slice_layers <= 0 || total_layers <= 0) return 0;
+    const int64_t n = std::min<int64_t>(slice_layers, total_layers);
+    const int64_t base = ((int64_t) rows * n + total_layers - 1) / total_layers;
+    if (pos <= 0) return base;
+    const int64_t depth = std::min<int64_t>(pos, kDepthCostScale * (kMaxDepthMultiplier - 1));
+    return (base * (kDepthCostScale + depth) + kDepthCostScale - 1) / kDepthCostScale;
 }
 
 }  // namespace basalt::model

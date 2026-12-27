@@ -2,6 +2,8 @@
 // and its rows.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/vision/video.hpp"
+
 namespace basalt::models::gemma4 {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -12,16 +14,20 @@ namespace basalt::models::gemma4 {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
+    if (r.pos < 0 || r.pos > cells_valid_ || r.n_tokens < 0)
+        return {model::Status::Error, "gemma4: the prompt starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    cells_valid_ = r.pos;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-    if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    int windows = 0;
-    for (int t0 = 0; t0 < r.n_tokens;) {
+    if (r.beside && cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "gemma4: the session stream failed"};
+    int windows = 0, t0 = 0;
+    for (; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
@@ -60,17 +66,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            cells_valid_ = r.pos + t0;
             r.progress(t0);
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+    cells_valid_ = r.pos + t0;
     stale_ = false;
     return {};
 }
 
 // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its <|image|> tokens' embeddings,
-// read as one prompt chunk whose window layers attend both ways among them.
+// read as one prompt chunk, its window layers attending both ways among them where the model asks.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
@@ -83,12 +91,50 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     return {};
 }
 
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                    model::ImageGrid& grid, std::vector<double>& times) {
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
+    const int cap = max_frames > 0 ? std::min(max_frames, g_.video_max_frames) : g_.video_max_frames;
+    basalt::vision::VideoOptions vo;
+    vo.sample = [fps, cap](int64_t total, double src_fps) { return sample_video_frames(total, src_fps, fps, cap); };
+    vo.canvas = [](int w, int h) { return basalt::vision::Size{w, h}; };   // the encoder resizes to its own plan
+    vo.max_held_pixels = 1ll << 30;
+    basalt::vision::Video v;
+    std::string err;
+    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "gemma4: " + err};
+    const int n = (int) v.indices.size();
+    ImagePlan plan;
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, g_.video_cells, group, plan, err))
+        return {model::Status::Error, "gemma4: " + err};
+    groups = n;
+    grid = {plan.cols, plan.rows};
+    times.clear();
+    times.reserve((size_t) n);
+    const double rate = v.fps > 0.0 ? v.fps : 24.0;
+    for (int i = 0; i < n; ++i) times.push_back((double) v.indices[(size_t) i] / rate);
+    return {};
+}
+
+model::Result Session::encode_audio(const std::string& path,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                                    std::vector<int>& chunk_rows) {
+    AudioEncoder& enc = m_.audio_encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: audio encoder not staged"};
+    std::string err;
+    if (!enc.encode_file(path, chunk, chunk_rows, err)) return {model::Status::Error, "gemma4: " + err};
+    return {};
+}
+
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "gemma4: the picture starts past valid cells"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
+    cells_valid_ = pos;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     std::string berr;
@@ -98,7 +144,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         ~End() { p.end(); }
     } end{sh_->prompt};
     try {
-        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+        sh_->prompt.picture(rows, n_rows, pos, g_.bidir_vision, caches_, stream_);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
     }
@@ -108,6 +154,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     win_rows_ = 0;     // no drafter state and no logits for these rows
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the picture failed"};
+    cells_valid_ = pos + n_rows;
     stale_ = false;
     return {};
 }

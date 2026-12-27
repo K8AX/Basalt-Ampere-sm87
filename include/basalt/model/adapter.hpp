@@ -564,6 +564,14 @@ public:
     /// Windows: between requests, give back the commit WDDM charged for the GPU allocations made since the last sweep.
     virtual void vram_commit_sweep() {}
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
+    /// Encodes an audio file into one or more 30 s embedding chunks, calling `chunk(rows, n)` per chunk.
+    virtual Result encode_audio(const std::string& path,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                                std::vector<int>& chunk_rows) {
+        (void) path; (void) chunk; (void) chunk_rows;
+        return {Status::NotImplemented, "this model reads no audio"};
+    }
+    virtual bool reads_audio() const { return false; }
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
         (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
@@ -639,6 +647,7 @@ struct TokenNames {
     std::string turn;
     std::string image_pad;
     std::string video_pad;
+    std::string audio_pad = {};
     /// The role word after `turn` that opens the model's own reply (empty: the turn token opens no reply).
     std::string reply_role;
     /// The role word after `turn` that opens a system turn (empty: none known): leading system turns are one system prompt.

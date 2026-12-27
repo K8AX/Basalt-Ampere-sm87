@@ -132,7 +132,7 @@ class VisionTower(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "no pack counterpart"):
             build({"extra": {G.VISION + "encoder.layers.0.layer_scalar": (1,)}})
 
-    def test_clipped_linears_are_refused(self):
+    def test_clipped_linears_without_clamps_are_refused(self):
         with self.assertRaisesRegex(S.ConvertError, "use_clipped_linears"):
             build({"vision_cfg": {"use_clipped_linears": True}})
 
@@ -422,6 +422,13 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
               "hidden_size": h, "intermediate_size": ff, "moe_intermediate_size": moe_ff}
         (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc}))
         return vals, h, moe_ff, n_exp
+
+    def test_layer_lists(self):
+        self.assertEqual(G.parse_layers("0, 5,10-12"), [0, 5, 10, 11, 12])
+        self.assertEqual(G.parse_layers(None), [])
+        for text in ("12-10", "1-", "-1", "1-2-3", "all"):
+            with self.subTest(text=text), self.assertRaisesRegex(S.ConvertError, "neither a layer N nor a range"):
+                G.parse_layers("0," + text)
 
     def test_experts_nvfp4_and_mxfp8_match_cpu_reference_and_fallback(self):
         with tempfile.TemporaryDirectory() as d:

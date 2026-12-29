@@ -136,7 +136,7 @@ public:
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
     uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
-    uint64_t ple_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2; }   ///< the per-layer token table
+    uint64_t ple_bytes() const { return ple_dev_ ? (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2 : 0; }   ///< the per-layer token table
     bool ple_in_ram() const { return ple_host_ != nullptr; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.

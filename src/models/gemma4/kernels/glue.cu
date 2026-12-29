@@ -13,6 +13,12 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <map>
+#include <mutex>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -440,9 +446,74 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     check("ffn_end");
 }
 
+namespace {
+// The per-layer token table left on disk: one pinned staging table per stream.
+struct PleDisk {
+    int fd = -1;
+    uint64_t offset = 0;
+    int64_t vocab = 0;
+    struct Stage {
+        uint16_t* rows = nullptr;
+        int32_t* ids = nullptr;
+        int cap = 0;
+        size_t row_bytes = 0;
+    };
+    std::map<void*, Stage> stages;
+    std::mutex mu;
+} ple_disk;
+
+// Waits for the stream (the token ids may be written by earlier work on it), reads each row's token line and points
+// table and tokens at the staging copy. The stream is idle on return, so the previous step is done with the buffer.
+void ple_from_disk(const uint16_t*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream) {
+#ifdef _WIN32
+    throw std::runtime_error("gemma4: the per-layer table can only be read from disk on Linux");
+#else
+    std::lock_guard<std::mutex> lock(ple_disk.mu);
+    if (ple_disk.fd < 0) throw std::runtime_error("gemma4: no per-layer table");
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) throw std::runtime_error("gemma4: ple stream");
+    std::vector<int32_t> want((size_t) rows);
+    if (cudaMemcpy(want.data(), tokens, (size_t) rows * sizeof(int32_t), cudaMemcpyDefault) != cudaSuccess)
+        throw std::runtime_error("gemma4: ple token ids");
+    const size_t row_bytes = (size_t) n_layers * (size_t) width * sizeof(uint16_t);
+    PleDisk::Stage& s = ple_disk.stages[stream];
+    if (rows > s.cap || row_bytes != s.row_bytes) {
+        if (s.rows) cudaFreeHost(s.rows);
+        if (s.ids) cudaFreeHost(s.ids);
+        s = {};
+        if (cudaHostAlloc(&s.rows, (size_t) rows * row_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&s.ids, (size_t) rows * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess)
+            throw std::runtime_error("gemma4: ple staging memory");
+        s.cap = rows;
+        s.row_bytes = row_bytes;
+    }
+    for (int i = 0; i < rows; ++i) {
+        if (want[i] < 0 || want[i] >= ple_disk.vocab) throw std::runtime_error("gemma4: ple token out of range");
+        char* dst = reinterpret_cast<char*>(s.rows) + (size_t) i * row_bytes;
+        const off_t at = (off_t) (ple_disk.offset + (uint64_t) want[i] * row_bytes);
+        for (size_t got = 0; got < row_bytes;) {
+            const ssize_t n = pread(ple_disk.fd, dst + got, row_bytes - got, at + (off_t) got);
+            if (n <= 0) throw std::runtime_error("gemma4: reading the per-layer table failed");
+            got += (size_t) n;
+        }
+        s.ids[i] = i;
+    }
+    table = s.rows;
+    tokens = s.ids;
+#endif
+}
+}  // namespace
+
+void ple_set_disk(int fd, uint64_t offset, int64_t vocab) {
+    std::lock_guard<std::mutex> lock(ple_disk.mu);
+    ple_disk.fd = fd;
+    ple_disk.offset = offset;
+    ple_disk.vocab = vocab;
+}
+
 void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
                  float eps, int rows, int n_layers, int width, void* stream) {
     if (rows <= 0) return;
+    if (!table) ple_from_disk(table, tokens, rows, n_layers, width, stream);
     bk::launch_pdl(ple_combine_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, ctx,
                    table, tokens, w, proj_scale, tok_scale, eps, n_layers, width);
     check("ple_combine");

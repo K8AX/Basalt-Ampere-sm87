@@ -203,6 +203,10 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// embedding (a product of `per_layer_model_projection`), and becomes (rms(ctx * proj_scale) * w + table[token] * tok_scale)
 /// * 2^-0.5 per layer's `width` values: `table` BF16 rows of n_layers * width (the per-layer token table, mapped host
 /// memory), `w` [width]. The layer l's input is at ctx + row * n_layers * width + l * width.
+/// Serves the per-layer token table from the pack file: ple_combine called with table == nullptr reads the rows it
+/// needs from fd at offset. Linux only.
+void ple_set_disk(int fd, uint64_t offset, int64_t vocab);
+
 void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
                  float eps, int rows, int n_layers, int width, void* stream);
 /// g[r][i] = gelu_tanh(g[r][i]) * in[r][i] for i < n (g rows `ld_g` apart, in rows `ld_in` apart): a layer's gate times its input.

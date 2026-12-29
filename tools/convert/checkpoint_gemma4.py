@@ -41,6 +41,7 @@ import hashlib
 import json
 import math
 import multiprocessing
+import os
 import pathlib
 import re
 import sys
@@ -641,6 +642,24 @@ def parse_layers(text: str | None) -> list[int]:
             out += range(int(m[1]), int(m[2] or m[1]) + 1)
     return out
 
+def _bf16_pieces(ck, src, name, piece: int = 16 << 20):
+    """A BF16 tensor's bytes in pieces, read straight from its file (the per-layer table is over 5 GiB)."""
+    path, off, dtype, shape, _ = ck.t[src]
+    if dtype != "BF16":
+        raise S.ConvertError(f"{name}: {src} is {dtype}, expected BF16")
+    left = int(np.prod(shape)) * 2
+    with open(path, "rb") as f:
+        f.seek(off)
+        while left:
+            b = f.read(min(piece, left))
+            if not b or len(b) % 2:
+                raise S.ConvertError(f"{name}: short read of {src}")
+            if np.any((np.frombuffer(b, "<u2") & 0x7F80) == 0x7F80):
+                raise S.ConvertError(f"{name} has a non-finite value")
+            left -= len(b)
+            yield b
+
+
 def build(a, Job, fingerprint, die) -> None:
     import tokenizer
     out = pathlib.Path(a.out)
@@ -654,6 +673,8 @@ def build(a, Job, fingerprint, die) -> None:
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
         vision, audio = runs_vision(ck), runs_audio(ck)
+        if os.environ.get("BASALT_GEMMA4_TEXT_ONLY") == "1":
+            vision = audio = False
         carried = "text" + (", vision" if vision else "") + (", audio" if audio else "")
         for k, ok_mod in (("vision_config", vision), ("audio_config", audio)):
             if ck.config.get(k) and not ok_mod:
@@ -681,6 +702,8 @@ def build(a, Job, fingerprint, die) -> None:
             for n, info in plan.tensors.items():
                 if info.form in ("F8_E4M3", "NVFP4_PLANES"):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
+                elif info.form == "BF16" and info.how == "id":   # copied as stored, a piece at a time
+                    parts.append(Stream(info.expected_bytes(), _bf16_pieces(info.extra.get("ck", plan.ck), info.src, n)))
                 else:
                     parts.append(plan.float_bytes(n))
                 names.append(n)

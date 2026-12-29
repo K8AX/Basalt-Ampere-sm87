@@ -355,8 +355,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) return fail(err);
     if (g.n_ple > 0) {
         const int64_t W = (int64_t) g.n_layers * g.n_ple;
-        if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err) ||
-            !mat("per_layer_model_proj", W, E, reads, file, ple_proj_, err) ||
+        const char* disk = std::getenv("BASALT_GEMMA4_PLE_DISK");
+        if (disk && std::string(disk) == "1") {
+            const TensorRef* t = pack_.find("per_layer_token_embd.weight");
+            if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16");
+            ple_set_disk(fd_, t->offset, V);
+        } else if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err)) {
+            return fail(err);
+        }
+        if (!mat("per_layer_model_proj", W, E, reads, file, ple_proj_, err) ||
             !(ple_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err)))
             return fail(err);
     }

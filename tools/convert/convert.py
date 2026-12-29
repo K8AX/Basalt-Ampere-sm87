@@ -24,11 +24,12 @@
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
-  --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
+  --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision/audio sections are copied from BASE byte for byte
                      (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
                      the other); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A tensor with a section of its own
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
-                     tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
+                     tensor. For Gemma 4, assistant tensors and an IQ3 PLE table's BF16 counterpart come from BASE too.
+                     An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
@@ -191,6 +192,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -260,12 +262,75 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
-def same_tokens(a, b) -> bool:
+def same_tokens(a, b, gemma4: bool = False) -> bool:
     """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
     `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
     if a is None or b is None or len(a) != len(b):
         return a == b
-    return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
+    if all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b))):
+        return True
+    if not gemma4:
+        return False
+    # HF's Gemma 4 tokenizer writes SentencePiece pieces in the byte alphabet (`Ċ` for newline, `Ġ` for
+    # space). llama.cpp GGUF writes those same pieces as SentencePiece strings (`\n` and `▁`). Compare the
+    # GGUF spelling after the conversion the Gemma 4 tokenizer itself uses.
+    from tokenizer import BYTE_TO_UNICODE
+    def gemma4_gguf_piece(piece: str) -> str:
+        return "".join(BYTE_TO_UNICODE[c] for c in piece.replace("▁", " ").encode("utf-8"))
+    return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} or gemma4_gguf_piece(y) == x
+               for i, (x, y) in enumerate(zip(a, b)))
+
+
+def gemma4_sections_tensors(tensors, base: ModelFile, base_path: str, base_meta: dict, kv: dict):
+    """Use a checkpoint pack's BF16 PLE table and assistant tensors with a quantized Gemma 4 GGUF."""
+    if kv.get("general.architecture") != "gemma4":
+        return tensors
+    records = base_meta.get("tensors", {})
+    base_kv = base_meta.get("gguf_kv", {})
+    for key in ("gemma4.block_count", "gemma4.embedding_length", "gemma4.feed_forward_length"):
+        if key in kv and key in base_kv and kv[key] != base_kv[key]:
+            raise S.ConvertError(f"the Gemma 4 --sections-from pack has different {key}")
+    gguf = base.sections.get("gguf")
+    if gguf is None:
+        raise S.ConvertError("the Gemma 4 --sections-from pack has no gguf section")
+    gguf_off, gguf_size, _ = gguf
+
+    def source_record(name: str, rec: dict, shape=None):
+        if rec.get("section", "gguf") != "gguf":
+            raise S.ConvertError(f"{base_path}: {name} is not stored in its gguf section")
+        off, size = int(rec.get("offset", -1)), int(rec.get("bytes", -1))
+        if off < 0 or size < 0 or off + size > gguf_size:
+            raise S.ConvertError(f"{base_path}: {name} lies outside its gguf section")
+        info = SimpleNamespace(name=name, type_name=rec["type"], type_id=int(rec["type_id"]),
+                               shape=list(shape if shape is not None else rec["shape"]))
+        return (name, base_path, gguf_off + off, size, info)
+
+    present = {x[0] for x in tensors}
+    ple = next((x for x in tensors if x[0] == "per_layer_token_embd.weight"), None)
+    if ple is not None and ple[4].type_name != "BF16":
+        rec = records.get("per_layer_token_embd.weight")
+        if not rec or rec.get("type") != "BF16" or int(rec.get("type_id", -1)) != 30:
+            raise S.ConvertError("Gemma 4's loader needs a BF16 per-layer token table; use --sections-from with a matching checkpoint pack")
+        base_shape = [int(d) for d in rec.get("shape", [])]
+        source_shape = [int(d) for d in ple[4].shape]
+        while base_shape and base_shape[-1] == 1:
+            base_shape.pop()
+        while source_shape and source_shape[-1] == 1:
+            source_shape.pop()
+        if base_shape != source_shape:
+            raise S.ConvertError("the BF16 Gemma 4 PLE table in --sections-from has different dimensions")
+        replacement = source_record("per_layer_token_embd.weight", rec, ple[4].shape)
+        tensors = [replacement if x[0] == "per_layer_token_embd.weight" else x for x in tensors]
+
+    assistant = [name for name in records if name.startswith("assistant.")]
+    if assistant and not any(name.startswith("assistant.") for name in present):
+        for name in assistant:
+            tensors.append(source_record(name, records[name]))
+        kv.update({k: v for k, v in base_kv.items() if k.startswith("gemma4.assistant.")})
+    elif assistant and any(name.startswith("assistant.") for name in present):
+        if not set(assistant).issubset(present):
+            raise S.ConvertError("the source GGUF and --sections-from pack contain different assistant tensor sets")
+    return tensors
 
 
 def convert(a) -> None:
@@ -368,8 +433,18 @@ def convert(a) -> None:
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
-            if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
-                die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
+            base_kv = base_meta.get("gguf_kv", {})
+            if not same_tokens(base_kv.get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens"),
+                               gemma4=kv.get("general.architecture") == "gemma4"):
+                die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its assistant, drafter and projector sections would not fit")
+            tensors = gemma4_sections_tensors(tensors, base, a.sections_from, base_meta, kv)
+        if kv.get("general.architecture") == "gemma4":
+            ple = next((x for x in tensors if x[0] == "per_layer_token_embd.weight"), None)
+            if ple is not None and ple[4].type_name != "BF16":
+                raise S.ConvertError(
+                    "Gemma 4's Basalt loader needs a BF16 per-layer token table; "
+                    "use --sections-from with a matching checkpoint pack"
+                )
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
@@ -472,7 +547,8 @@ def convert(a) -> None:
                                      "bytes": size, "offset": 0, "section": section}
             mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
             if base is not None:
-                prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
+                prefixes = (("vision/", "audio/", "dspark/") if mtp_gguf is not None
+                            else ("mtp/", "vision/", "audio/", "dspark/"))
                 if mtp_lost:
                     print(mtp_lost_note(a.sections_from), flush=True)
                 drafter_sections = {"dfly", "dflash2", "dflash2/data"}

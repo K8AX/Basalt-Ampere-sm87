@@ -152,6 +152,16 @@ class Extract(unittest.TestCase):
                 data = (Path(d) / "tokenizer" / name).read_bytes()
                 self.assertTrue(b"\n" in data and b"\r" not in data, "%s: lines do not end in LF alone" % name)
 
+    def test_gemma4_model_selects_sentencepiece_tokenizer(self):
+        tokens = ["<0x%02X>" % i for i in range(256)]
+        md = {"tokenizer.ggml.model": "gemma4", "tokenizer.ggml.tokens": tokens,
+              "tokenizer.ggml.merges": [], "tokenizer.ggml.token_type": [T.TYPE_BYTE] * 256}
+        tk = T.Tokenizer.from_metadata(md)
+        self.assertEqual(tk.pre, "gemma4")
+        self.assertTrue(tk.sentencepiece)
+        text = "Gemma 4: \u2603"
+        self.assertEqual(tk.decode(tk.encode(text)), text)
+
 
 class PreTokenizer(unittest.TestCase):
     """The pre-tokenizer a pack names is the one it gets: the wrong regex splits a prompt differently from the

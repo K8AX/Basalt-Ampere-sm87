@@ -290,6 +290,10 @@ def gemma4_sections_tensors(tensors, base: ModelFile, base_path: str, base_meta:
     for key in ("gemma4.block_count", "gemma4.embedding_length", "gemma4.feed_forward_length"):
         if key in kv and key in base_kv and kv[key] != base_kv[key]:
             raise S.ConvertError(f"the Gemma 4 --sections-from pack has different {key}")
+    # GGUF producers omit some Gemma 4 fields and use `key_length` for the full-attention width. The
+    # checkpoint pack carries the engine's complete geometry, so use its Gemma 4 keys after checking the
+    # dimensions above and the vocabulary in `same_tokens`.
+    kv.update({k: v for k, v in base_kv.items() if k.startswith("gemma4.")})
     gguf = base.sections.get("gguf")
     if gguf is None:
         raise S.ConvertError("the Gemma 4 --sections-from pack has no gguf section")
@@ -326,7 +330,6 @@ def gemma4_sections_tensors(tensors, base: ModelFile, base_path: str, base_meta:
     if assistant and not any(name.startswith("assistant.") for name in present):
         for name in assistant:
             tensors.append(source_record(name, records[name]))
-        kv.update({k: v for k, v in base_kv.items() if k.startswith("gemma4.assistant.")})
     elif assistant and any(name.startswith("assistant.") for name in present):
         if not set(assistant).issubset(present):
             raise S.ConvertError("the source GGUF and --sections-from pack contain different assistant tensor sets")
@@ -616,7 +619,7 @@ def convert(a) -> None:
 
             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])] + draft_sources
             meta = {
-                "format": "basalt", "version": 2, "name": a.name,
+                "format": "basalt", "version": 2, "name": a.name, "arch": kv.get("general.architecture"),
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,

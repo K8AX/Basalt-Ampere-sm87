@@ -462,41 +462,64 @@ struct PleDisk {
     std::mutex mu;
 } ple_disk;
 
-// Waits for the stream (the token ids may be written by earlier work on it), reads each row's token line and points
-// table and tokens at the staging copy. The stream is idle on return, so the previous step is done with the buffer.
+// Queues the token-id copy and the SSD read on the stream, so it works inside graph capture.
+// One staging buffer per (stream, token pointer, rows), kept for the life of the process: graphs replay it.
+struct PleStage {
+    uint16_t* rows = nullptr;
+    int32_t* ids = nullptr;
+    int32_t* want = nullptr;
+    int n = 0, fd = -1;
+    size_t row_bytes = 0;
+    uint64_t offset = 0;
+    int64_t vocab = 0;
+};
+#ifndef _WIN32
+void CUDART_CB ple_read(void* p) {
+    PleStage& s = *static_cast<PleStage*>(p);
+    for (int i = 0; i < s.n; ++i) {
+        if (s.want[i] < 0 || s.want[i] >= s.vocab) {
+            std::fprintf(stderr, "gemma4: ple token out of range\n");
+            std::abort();
+        }
+        char* dst = reinterpret_cast<char*>(s.rows) + (size_t) i * s.row_bytes;
+        const off_t at = (off_t) (s.offset + (uint64_t) s.want[i] * s.row_bytes);
+        for (size_t got = 0; got < s.row_bytes;) {
+            const ssize_t n = pread(s.fd, dst + got, s.row_bytes - got, at + (off_t) got);
+            if (n <= 0) {
+                std::fprintf(stderr, "gemma4: reading the per-layer table failed\n");
+                std::abort();
+            }
+            got += (size_t) n;
+        }
+    }
+}
+#endif
 void ple_from_disk(const uint16_t*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream) {
 #ifdef _WIN32
     throw std::runtime_error("gemma4: the per-layer table can only be read from disk on Linux");
 #else
     std::lock_guard<std::mutex> lock(ple_disk.mu);
     if (ple_disk.fd < 0) throw std::runtime_error("gemma4: no per-layer table");
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) throw std::runtime_error("gemma4: ple stream");
-    std::vector<int32_t> want((size_t) rows);
-    if (cudaMemcpy(want.data(), tokens, (size_t) rows * sizeof(int32_t), cudaMemcpyDefault) != cudaSuccess)
-        throw std::runtime_error("gemma4: ple token ids");
-    const size_t row_bytes = (size_t) n_layers * (size_t) width * sizeof(uint16_t);
-    PleDisk::Stage& s = ple_disk.stages[stream];
-    if (rows > s.cap || row_bytes != s.row_bytes) {
-        if (s.rows) cudaFreeHost(s.rows);
-        if (s.ids) cudaFreeHost(s.ids);
-        s = {};
-        if (cudaHostAlloc(&s.rows, (size_t) rows * row_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc(&s.ids, (size_t) rows * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess)
-            throw std::runtime_error("gemma4: ple staging memory");
-        s.cap = rows;
-        s.row_bytes = row_bytes;
+    static std::map<std::tuple<void*, const void*, int>, PleStage> stages;
+    PleStage& s = stages[std::make_tuple(stream, (const void*) tokens, rows)];
+    if (!s.rows) {
+        s.n = rows;
+        s.fd = ple_disk.fd;
+        s.offset = ple_disk.offset;
+        s.vocab = ple_disk.vocab;
+        s.row_bytes = (size_t) n_layers * (size_t) width * sizeof(uint16_t);
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        const bool ok = cudaHostAlloc(&s.rows, (size_t) rows * s.row_bytes, cudaHostAllocMapped) == cudaSuccess &&
+                        cudaHostAlloc(&s.ids, (size_t) rows * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
+                        cudaHostAlloc(&s.want, (size_t) rows * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        if (!ok) throw std::runtime_error("gemma4: ple staging memory");
+        for (int i = 0; i < rows; ++i) s.ids[i] = i;
     }
-    for (int i = 0; i < rows; ++i) {
-        if (want[i] < 0 || want[i] >= ple_disk.vocab) throw std::runtime_error("gemma4: ple token out of range");
-        char* dst = reinterpret_cast<char*>(s.rows) + (size_t) i * row_bytes;
-        const off_t at = (off_t) (ple_disk.offset + (uint64_t) want[i] * row_bytes);
-        for (size_t got = 0; got < row_bytes;) {
-            const ssize_t n = pread(ple_disk.fd, dst + got, row_bytes - got, at + (off_t) got);
-            if (n <= 0) throw std::runtime_error("gemma4: reading the per-layer table failed");
-            got += (size_t) n;
-        }
-        s.ids[i] = i;
-    }
+    cudaError_t e = cudaMemcpyAsync(s.want, tokens, (size_t) rows * sizeof(int32_t), cudaMemcpyDefault, (cudaStream_t) stream);
+    if (e == cudaSuccess) e = cudaLaunchHostFunc((cudaStream_t) stream, ple_read, &s);
+    if (e != cudaSuccess) throw std::runtime_error(std::string("gemma4: ple queue: ") + cudaGetErrorName(e));
     table = s.rows;
     tokens = s.ids;
 #endif

@@ -71,6 +71,9 @@ struct Shared {
     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
     float* ple = nullptr;                                                               // [R][n_layers * n_ple]: each layer's per-layer input
     void* act = nullptr;                                                                // wgemm activations
+    float* iq_x = nullptr;                                                              // i-quant fp32 activation scratch [R][max_K]
+    void* iq_q = nullptr;                                                               // i-quant q8_1 activation scratch
+    float* iq_ple_tmp = nullptr;                                                        // i-quant PLE dequant scratch [R][n_layers * n_ple]
     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
     float *rlog = nullptr, *rw = nullptr;
     int32_t* ids = nullptr;

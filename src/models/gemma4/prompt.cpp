@@ -6,6 +6,8 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include <cublas_v2.h>
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -42,7 +44,7 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
+void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq) {
     const size_t C = kChunk, E = (size_t) g.n_embd;
     size_t qmax = 0, kmax = 0;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -55,7 +57,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     ple_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
-    act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
+    const size_t maxk = std::max({E, qmax, (size_t) F});
+    act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) maxk));
+    if (iq) {
+        iq_q_ = c.take<uint8_t>(C * (maxk / 32) * 36);
+        iq_ple_tmp_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
+        const size_t w_max = std::max({E * qmax, E * (size_t) F, E * (size_t) g.n_ple});
+        iq_w16_ = c.take<uint16_t>(w_max);
+        iq_x16_ = c.take<uint16_t>(C * maxk);
+    }
     // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
     // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
@@ -85,10 +95,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     h16_ = c.take<uint16_t>(P * Fk), mx_blk_ = c.take<int32_t>(NE + 1);
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
+uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
+    p.layout(c, g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq);
     return c.at;
 }
 
@@ -102,6 +112,7 @@ PromptPath::~PromptPath() {
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     if (io_h_) cudaFreeHost(io_h_);
+    if (iq_cublas_) cublasDestroy(static_cast<cublasHandle_t>(iq_cublas_));
     if (base_) cudaFree(base_);
 }
 
@@ -135,6 +146,13 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
         err = "cannot create the prompt path's MoE stream";
         return false;
     }
+    if (m.iq() && !iq_cublas_) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+            cublasSetMathMode(h, CUBLAS_TENSOR_OP_MATH);
+            iq_cublas_ = h;
+        }
+    }
     return unpark(err);
 }
 
@@ -148,7 +166,7 @@ bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
     const Gemma4Model& m = *m_;
     Carve c;
-    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
+    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts(), m.iq());
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -156,7 +174,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
+    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts(), m.iq());
     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
     return true;
 }
@@ -274,7 +292,13 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
-    embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    if (m_->iq()) {
+        const int et = m_->embedding_type();
+        bk::iq_embed_rows(et, m_->embedding(), bk::iq_row_bytes(et, g.n_embd), io_, rows, g.n_embd, x_, st);
+        scale_f32(x_, (int64_t) rows * g.n_embd, g.embed_scale, st);
+    } else {
+        embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    }
     if (g.n_ple > 0) ple_inputs(rows, st);
     layers(rows, pos0, false, caches, st, paced);
 }
@@ -291,6 +315,19 @@ void PromptPath::picture(const float* emb, int rows, int64_t pos0, bool span, co
 void PromptPath::ple_inputs(int rows, cudaStream_t st) {
     const Geometry& g = m_->geo();
     const Mat& m = m_->ple_model_proj();
+    if (m_->iq()) {
+        bk::quantize_q8_1_rows(x_, rows, g.n_embd, iq_q_, st);
+        bk::native_mmvq(m.gguf_type, m.w, iq_q_, ple_, g.n_embd, (int) m.rows, rows, st);
+        const void* tab = m_->ple_table();
+        const int32_t* tok = io_;
+        if (!tab) ple_disk_stage(tab, tok, rows, g.n_layers, g.n_ple, st);
+        const int pt = m_->ple_type();
+        const int64_t tw = (int64_t) g.n_layers * g.n_ple;
+        bk::iq_embed_rows(pt, tab, bk::iq_row_bytes(pt, tw), tok, rows, tw, iq_ple_tmp_, st);
+        ple_combine_f32(ple_, iq_ple_tmp_, m_->ple_proj_norm(), 1.f / std::sqrt((float) g.n_embd), g.ple_scale, g.rms_eps, rows,
+                        g.n_layers, g.n_ple, st);
+        return;
+    }
     fp8::quantize(x_, rows, g.n_embd, g.n_embd, act_, st);
     fp8::gemm(m.w, m.rows, g.n_embd, m.scale, act_, rows, ple_, m.rows, fp8::Epilogue::Store, st);
     ple_combine(ple_, m_->ple_table(), io_, m_->ple_proj_norm(), 1.f / std::sqrt((float) g.n_embd), g.ple_scale, g.rms_eps, rows,
@@ -304,6 +341,13 @@ void PromptPath::ple_layer(int l, int rows, cudaStream_t st) {
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l);
     const int E = g.n_embd, n = g.n_ple;
+    if (m.iq()) {
+        bk::quantize_q8_1_rows(x_, rows, E, iq_q_, st);
+        bk::native_mmvq(w.ple_gate.gguf_type, w.ple_gate.w, iq_q_, g_, E, n, rows, st);
+        ple_gate_mul_q8_1(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, iq_q_, st);
+        bk::native_mmvq(w.ple_proj.gguf_type, w.ple_proj.w, iq_q_, mlp_, n, E, rows, st);
+        return;
+    }
     fp8::quantize(x_, rows, E, E, act_, st);
     fp8::gemm(w.ple_gate.w, n, E, w.ple_gate.scale, act_, rows, g_, n, fp8::Epilogue::Store, st);
     ple_gate_mul(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, st);
@@ -332,11 +376,38 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         const bool own = g.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
+        // helper: dequant weight to FP16 and multiply x16[rows, K] * W^T[K, out] -> y[rows, out] via cuBLAS Tensor Cores
+        const auto iq_gemm = [&](const Mat& mat, const uint16_t* x16, float* y) {
+            cublasHandle_t h = static_cast<cublasHandle_t>(iq_cublas_);
+            cublasSetStream(h, st);
+            bk::iq_dequant_f16(mat.gguf_type, mat.w, mat.rows * mat.K, iq_w16_, st);
+            const float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) mat.rows, rows, (int) mat.K,
+                         &alpha, iq_w16_, CUDA_R_16F, (int) mat.K, x16, CUDA_R_16F, (int) mat.K,
+                         &beta, y, CUDA_R_32F, (int) mat.rows,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        };
+        const bool use_tc = m.iq() && iq_cublas_ && iq_w16_ && iq_x16_ && rows >= 16;
         // attention
-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
-        const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
-                                     {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        if (m.iq()) {
+            bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
+            if (use_tc && bk::iq_supported(w.q.gguf_type)) {
+                f32_to_f16(xn_, iq_x16_, (int64_t) rows * E, st);
+                iq_gemm(w.q, iq_x16_, q_);
+                if (own) iq_gemm(w.k, iq_x16_, k_);
+                if (own && !s.one) iq_gemm(w.v, iq_x16_, v_);
+            } else {
+                bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
+                bk::native_mmvq(w.q.gguf_type, w.q.w, iq_q_, q_, E, (int) qd, rows, st);
+                if (own) bk::native_mmvq(w.k.gguf_type, w.k.w, iq_q_, k_, E, (int) kd, rows, st);
+                if (own && !s.one) bk::native_mmvq(w.v.gguf_type, w.v.w, iq_q_, v_, E, (int) kd, rows, st);
+            }
+        } else {
+            fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+            const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+                                         {w.v.w, w.v.rows, w.v.scale, v_, kd}};
+            fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        }
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
@@ -358,8 +429,18 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        fp8::quantize(q_, rows, qd, qd, act_, st);
-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        if (m.iq()) {
+            if (use_tc && bk::iq_supported(w.o.gguf_type)) {
+                f32_to_f16(q_, iq_x16_, (int64_t) rows * qd, st);
+                iq_gemm(w.o, iq_x16_, tmp_);
+            } else {
+                bk::quantize_q8_1_rows(q_, rows, qd, iq_q_, st);
+                bk::native_mmvq(w.o.gguf_type, w.o.w, iq_q_, tmp_, (int) qd, E, rows, st);
+            }
+        } else {
+            fp8::quantize(q_, rows, qd, qd, act_, st);
+            fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        }
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
@@ -413,7 +494,23 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         // the dense MLP runs concurrently on st while routed MoE executes on moe_
-        if (m.mlp_nvfp4()) {
+        if (m.iq()) {
+            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
+            if (use_tc && bk::iq_supported(w.gate.gguf_type) && bk::iq_supported(w.up.gguf_type) && bk::iq_supported(w.down.gguf_type)) {
+                f32_to_f16(xn_, iq_x16_, (int64_t) rows * E, st);
+                iq_gemm(w.gate, iq_x16_, g_);
+                iq_gemm(w.up, iq_x16_, u_);
+                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+                f32_to_f16(g_, iq_x16_, (int64_t) rows * F, st);
+                iq_gemm(w.down, iq_x16_, mlp_);
+            } else {
+                bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
+                bk::native_mmvq(w.gate.gguf_type, w.gate.w, iq_q_, g_, E, (int) F, rows, st);
+                bk::native_mmvq(w.up.gguf_type, w.up.w, iq_q_, u_, E, (int) F, rows, st);
+                gelu_mul_q8_1(g_, u_, rows, g.n_ff, F, iq_q_, st);
+                bk::native_mmvq(w.down.gguf_type, w.down.w, iq_q_, mlp_, (int) F, E, rows, st);
+            }
+        } else if (m.mlp_nvfp4()) {
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);

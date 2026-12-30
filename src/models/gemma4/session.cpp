@@ -15,7 +15,7 @@ namespace {
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits.
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t R, bool blog, A&& a) {
+void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, bool iq, int64_t R, bool blog, A&& a) {
     const int64_t E = g.n_embd;
     int64_t qmax = 0, kmax = 0;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -28,7 +28,13 @@ void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t
     s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
     s.g_alloc(f, R, F);
     s.ple = g.n_ple > 0 ? f(R * g.n_layers * g.n_ple) : nullptr;   // the per-layer embeddings' inputs of every layer
-    s.act = a(wg::act_bytes(std::max({E, qmax, F})));
+    const int64_t maxk = std::max({E, qmax, F});
+    s.act = a(wg::act_bytes(maxk));
+    if (iq) {
+        s.iq_x = f(R * maxk);
+        s.iq_q = a((size_t) R * (size_t) (maxk / 32) * 36);
+        s.iq_ple_tmp = g.n_ple > 0 ? f(R * g.n_layers * g.n_ple) : nullptr;
+    }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
     s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
     s.io = (int32_t*) a(2 * R * 4);
@@ -76,7 +82,7 @@ void lay_own(Drafts& ds, int32_t*& pick, float*& lp, const Geometry& g, const Dr
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions) {
+uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions, bool iq) {
     const Geometry& g = pack.geo;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -86,10 +92,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_
     };
     {
         Shared s;
-        lay_shared(s, g, n_ff_pad, mlp_nvfp4, window_rows(sessions, true), sessions > 1, count);
-        if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, kRows, false, count);   // the side scratch
+        lay_shared(s, g, n_ff_pad, mlp_nvfp4, iq, window_rows(sessions, true), sessions > 1, count);
+        if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, iq, kRows, false, count);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq));
     DraftWidths d;
     if (drafter) {
         const DrafterGeometry& dg = g.drafter;
@@ -121,7 +127,7 @@ bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), R, main && m.sessions() > 1, a);
+    lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.iq(), R, main && m.sessions() > 1, a);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();

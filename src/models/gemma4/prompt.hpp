@@ -40,7 +40,7 @@ public:
     void end();
     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
-    static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
+    static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through the layers up to the last that keeps its own
     /// caches (Geometry::kv_layers), their keys and values written to `caches` ([layer]); no head. Queued on `st`; `tokens`
     /// are host memory, staged before the call returns. `paced`: decode windows run beside it (PrefillRequest::beside): its
@@ -61,7 +61,7 @@ private:
     void ple_inputs(int rows, cudaStream_t st);
     void ple_layer(int l, int rows, cudaStream_t st);
     struct Carve;
-    void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
+    void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq = false);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
     void issue(int l);
 
@@ -75,6 +75,11 @@ private:
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
     float* ple_ = nullptr;                                                    // [C][n_layers * n_ple]: each layer's per-layer input
     void* act_ = nullptr;                                                     // FP8 activations
+    void* iq_q_ = nullptr;                                                    // i-quant q8_1 activations
+    float* iq_ple_tmp_ = nullptr;                                             // i-quant PLE dequant scratch
+    uint16_t* iq_w16_ = nullptr;                                              // dequantized FP16 weight tile for cuBLAS prefill
+    uint16_t* iq_x16_ = nullptr;                                              // FP16 activations for cuBLAS prefill
+    void* iq_cublas_ = nullptr;                                               // cublasHandle_t (opaque to keep header light)
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
     float *rlog_ = nullptr, *rw_ = nullptr;

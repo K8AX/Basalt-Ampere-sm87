@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -377,6 +378,38 @@ __global__ void __launch_bounds__(kMergeThreads) moe_merge_kernel(const int32_t*
 
 }  // namespace
 
+__global__ void scale_f32_kernel(float* __restrict__ x, int64_t n, float scale) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        x[i] *= scale;
+}
+
+__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = __uint_as_float((uint32_t) src[i] << 16);
+}
+
+__global__ void __launch_bounds__(kThreads) ple_combine_f32_kernel(float* __restrict__ ctx, const float* __restrict__ tok_f32,
+                                                                    const float* __restrict__ w, float proj_scale, float tok_scale,
+                                                                    float eps, int n_layers, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int l = blockIdx.x, r = blockIdx.y;
+    const int64_t at = (int64_t) l * width, row = (int64_t) n_layers * width;
+    float* seg = ctx + (size_t) r * row + at;
+    const float* tok = tok_f32 + (size_t) r * row + at;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = seg[i] * proj_scale;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float c = seg[i] * proj_scale * inv * w[i];
+        const float t = tok[i] * tok_scale;
+        seg[i] = (c + t) * 0.70710678118654752f;
+    }
+}
+
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
@@ -452,6 +485,7 @@ struct PleDisk {
     int fd = -1;
     uint64_t offset = 0;
     int64_t vocab = 0;
+    size_t row_bytes = 0;
     struct Stage {
         uint16_t* rows = nullptr;
         int32_t* ids = nullptr;
@@ -474,23 +508,48 @@ struct PleStage {
     int64_t vocab = 0;
 };
 #ifndef _WIN32
+constexpr size_t kPleCacheSlots = 8192;   // direct-mapped host cache (~69 MiB for Q6_K E4B)
+struct PleCache {
+    std::vector<int32_t> tags;
+    std::vector<char> data;
+    size_t row_bytes = 0;
+    uint64_t offset = 0;
+    int fd = -1;
+    std::mutex mu;
+} ple_cache;
+
 void CUDART_CB ple_read(void* p) {
     PleStage& s = *static_cast<PleStage*>(p);
+    std::lock_guard<std::mutex> lock(ple_cache.mu);
+    if (ple_cache.fd != s.fd || ple_cache.offset != s.offset || ple_cache.row_bytes != s.row_bytes) {
+        ple_cache.fd = s.fd;
+        ple_cache.offset = s.offset;
+        ple_cache.row_bytes = s.row_bytes;
+        ple_cache.tags.assign(kPleCacheSlots, -1);
+        ple_cache.data.resize(kPleCacheSlots * s.row_bytes);
+    }
     for (int i = 0; i < s.n; ++i) {
-        if (s.want[i] < 0 || s.want[i] >= s.vocab) {
+        const int32_t id = s.want[i];
+        if (id < 0 || id >= s.vocab) {
             std::fprintf(stderr, "gemma4: ple token out of range\n");
             std::abort();
         }
         char* dst = reinterpret_cast<char*>(s.rows) + (size_t) i * s.row_bytes;
-        const off_t at = (off_t) (s.offset + (uint64_t) s.want[i] * s.row_bytes);
-        for (size_t got = 0; got < s.row_bytes;) {
-            const ssize_t n = pread(s.fd, dst + got, s.row_bytes - got, at + (off_t) got);
-            if (n <= 0) {
-                std::fprintf(stderr, "gemma4: reading the per-layer table failed\n");
-                std::abort();
+        const size_t slot = (size_t) id & (kPleCacheSlots - 1);
+        char* entry = ple_cache.data.data() + slot * s.row_bytes;
+        if (ple_cache.tags[slot] != id) {
+            const off_t at = (off_t) (s.offset + (uint64_t) id * s.row_bytes);
+            for (size_t got = 0; got < s.row_bytes;) {
+                const ssize_t n = pread(s.fd, entry + got, s.row_bytes - got, at + (off_t) got);
+                if (n <= 0) {
+                    std::fprintf(stderr, "gemma4: reading the per-layer table failed\n");
+                    std::abort();
+                }
+                got += (size_t) n;
             }
-            got += (size_t) n;
+            ple_cache.tags[slot] = id;
         }
+        std::memcpy(dst, entry, s.row_bytes);
     }
 }
 #endif
@@ -507,7 +566,7 @@ void ple_from_disk(const uint16_t*& table, const int32_t*& tokens, int rows, int
         s.fd = ple_disk.fd;
         s.offset = ple_disk.offset;
         s.vocab = ple_disk.vocab;
-        s.row_bytes = (size_t) n_layers * (size_t) width * sizeof(uint16_t);
+        s.row_bytes = ple_disk.row_bytes ? ple_disk.row_bytes : (size_t) n_layers * (size_t) width * sizeof(uint16_t);
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
         cudaThreadExchangeStreamCaptureMode(&mode);
         const bool ok = cudaHostAlloc(&s.rows, (size_t) rows * s.row_bytes, cudaHostAllocMapped) == cudaSuccess &&
@@ -531,6 +590,119 @@ void ple_set_disk(int fd, uint64_t offset, int64_t vocab) {
     ple_disk.fd = fd;
     ple_disk.offset = offset;
     ple_disk.vocab = vocab;
+    ple_disk.row_bytes = 0;
+}
+
+void ple_set_disk_typed(int fd, uint64_t offset, int64_t vocab, size_t row_bytes) {
+    std::lock_guard<std::mutex> lock(ple_disk.mu);
+    ple_disk.fd = fd;
+    ple_disk.offset = offset;
+    ple_disk.vocab = vocab;
+    ple_disk.row_bytes = row_bytes;
+}
+
+void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream) {
+    const uint16_t* raw = static_cast<const uint16_t*>(table);
+    ple_from_disk(raw, tokens, rows, n_layers, width, stream);
+    table = raw;
+}
+
+void scale_f32(float* x, int64_t n, float scale, void* stream) {
+    if (n <= 0 || scale == 1.0f) return;
+    scale_f32_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, n, scale);
+    check("scale_f32");
+}
+
+__global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = __float2half_rn(src[i]);
+}
+
+void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    f32_to_f16_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+        src, reinterpret_cast<__half*>(dst), n);
+    check("f32_to_f16");
+}
+
+void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_to_f32_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(src), dst, n);
+    check("bf16_to_f32");
+}
+
+// Warp-per-q8_1-block fused quantizers (eliminates intermediate FP32 global-memory round-trips).
+__global__ void __launch_bounds__(kThreads) bf16_to_q8_1_kernel(const uint16_t* __restrict__ src, int width,
+                                                                 bk::Q81Fm* __restrict__ xq) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = width / 32;
+    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (b >= nb) return;
+    const float v = __uint_as_float((uint32_t) src[(size_t) r * width + b * 32 + lane] << 16);
+    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
+}
+
+__global__ void __launch_bounds__(kThreads) gelu_mul_q8_1_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                                                  int n, int64_t ld, bk::Q81Fm* __restrict__ xq) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = (int) (ld / 32);
+    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (b >= nb) return;
+    const int64_t i = (int64_t) b * 32 + lane;
+    const float v = i < n ? gelu_tanh(g[(size_t) r * ld + i]) * u[(size_t) r * ld + i] : 0.f;
+    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
+}
+
+__global__ void __launch_bounds__(kThreads) ple_gate_mul_q8_1_kernel(float* __restrict__ g, int64_t ld_g,
+                                                                      const float* __restrict__ in, int64_t ld_in,
+                                                                      int n, bk::Q81Fm* __restrict__ xq) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = n / 32;
+    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (b >= nb) return;
+    const int i = b * 32 + lane;
+    const float v = gelu_tanh(g[(size_t) r * ld_g + i]) * in[(size_t) r * ld_in + i];
+    g[(size_t) r * ld_g + i] = v;
+    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
+}
+
+void bf16_to_q8_1(const void* src, int rows, int width, void* xq, void* stream) {
+    if (rows <= 0) return;
+    if (width % 32) throw std::invalid_argument("gemma4 bf16_to_q8_1: width not a multiple of 32");
+    const int slices = (width / 32 + kThreads / 32 - 1) / (kThreads / 32);
+    bk::launch_pdl(bf16_to_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   static_cast<const uint16_t*>(src), width, (bk::Q81Fm*) xq);
+    check("bf16_to_q8_1");
+}
+
+void gelu_mul_q8_1(const float* g, const float* u, int rows, int n, int64_t ld, void* xq, void* stream) {
+    if (rows <= 0) return;
+    if (ld % 32) throw std::invalid_argument("gemma4 gelu_mul_q8_1: width not a multiple of 32");
+    const int slices = ((int) (ld / 32) + kThreads / 32 - 1) / (kThreads / 32);
+    bk::launch_pdl(gelu_mul_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   g, u, n, ld, (bk::Q81Fm*) xq);
+    check("gelu_mul_q8_1");
+}
+
+void ple_gate_mul_q8_1(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* xq, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32) throw std::invalid_argument("gemma4 ple_gate_mul_q8_1: width not a multiple of 32");
+    const int slices = (n / 32 + kThreads / 32 - 1) / (kThreads / 32);
+    bk::launch_pdl(ple_gate_mul_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   g, ld_g, in, ld_in, n, (bk::Q81Fm*) xq);
+    check("ple_gate_mul_q8_1");
+}
+
+void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
+                     float eps, int rows, int n_layers, int width, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(ple_combine_f32_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   ctx, tok_f32, w, proj_scale, tok_scale, eps, n_layers, width);
+    check("ple_combine_f32");
 }
 
 void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,

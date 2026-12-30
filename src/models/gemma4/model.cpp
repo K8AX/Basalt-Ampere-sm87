@@ -18,6 +18,7 @@
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -120,11 +121,13 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     }
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions) {
+uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions, bool iq) {
     const uint64_t E = (uint64_t) g.n_embd;
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const uint64_t ple = (uint64_t) g.n_layers * g.n_ple;   // a row's per-layer inputs (0 without them)
-    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad + ple) * 4; };
+    const uint64_t maxk = std::max({E, qmax, (uint64_t) n_ff_pad});
+    const auto iq_extra = [&](uint64_t R) { return iq ? R * (maxk * 4 + (maxk / 32) * 36 + ple * 4) : 0; };
+    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad + ple) * 4 + iq_extra(R); };
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
     size_t ws_p = 0, ws_t = 0;
@@ -135,7 +138,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const bool windows = sessions > 1;
     const uint64_t side = windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
     return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
-           PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
+           PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq);
 }
 
 Gemma4Model::Gemma4Model() = default;
@@ -214,7 +217,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
         res.homes = res.beside_homes = need;
     } else {
         const uint64_t attach_b = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter_ != nullptr,
-                                               std::max(req.sessions, 1));
+                                               std::max(req.sessions, 1), iq_);
         res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
         res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
         res.modules = 128ull << 20;
@@ -268,8 +271,74 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
     return static_cast<float*>(p);
 }
 
+bool Gemma4Model::iq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                         std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " has unexpected shape for [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    const int type = t->type;
+    if (!basalt::kernels::native_mmvq_supported(type) && !basalt::kernels::iq_supported(type)) {
+        err = name + ".weight has unsupported i-quant type " + std::to_string(type);
+        return false;
+    }
+    const uint64_t want = (uint64_t) basalt::kernels::iq_row_bytes(type, K) * (uint64_t) rows;
+    if (t->bytes != want) {
+        err = name + ".weight has " + std::to_string(t->bytes) + " bytes, expected " + std::to_string(want);
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = device_;
+    reads.add(it);
+    m.w = static_cast<uint8_t*>(p);
+    m.scale = nullptr;
+    m.rows = rows;
+    m.K = K;
+    m.gguf_type = type;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
+bool Gemma4Model::iq_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
+                           uint16_t*& host, uint16_t*& dev, int& type, uint64_t& bytes, std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    if (!t || !basalt::kernels::embed_type_supported(t->type)) {
+        err = name + (t ? " has unsupported embedding type " + std::to_string(t->type) : " is missing");
+        return false;
+    }
+    const uint64_t want = (uint64_t) basalt::kernels::iq_row_bytes(t->type, width) * (uint64_t) rows;
+    if (t->bytes != want) {
+        err = name + " has " + std::to_string(t->bytes) + " bytes, expected " + std::to_string(want);
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    core::MappedTable table;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", what, [&](uint64_t b) { return device_buf(b); }, table, err))
+        return false;
+    host = static_cast<uint16_t*>(table.host);
+    dev = static_cast<uint16_t*>(table.dev);
+    type = t->type;
+    bytes = t->bytes;
+    reads.add(it);
+    return true;
+}
+
 bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
                       std::string& err, bool per_row, bool nvfp4) {
+    if (iq_) return iq_mat(name, rows, K, reads, file, m, err);
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
@@ -328,6 +397,11 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
+    {   // An i-quant pack (tools/convert/gemma4_iq_repack.py): raw GGUF weights, tied head.
+        const TensorRef* e = pack_.find("token_embd.weight");
+        const TensorRef* q0 = pack_.find("blk.0.attn_q.weight");
+        iq_ = (e && e->type != kTypeBF16) || (q0 && q0->type != kTypeF8 && q0->type != kTypeNvfp4Planes);
+    }
     flags_ = req;
     cudaGetDevice(&device_);
     kv_ = parse_kv(req.kv);
@@ -352,14 +426,34 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
     // e.g. under WSL2's ~1 GiB pinned budget); the per-layer embeddings' token table likewise
-    if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) return fail(err);
+    if (iq_) {
+        if (!iq_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, embd_type_, embd_bytes_, err))
+            return fail(err);
+    } else if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) {
+        return fail(err);
+    }
     if (g.n_ple > 0) {
         const int64_t W = (int64_t) g.n_layers * g.n_ple;
         const char* disk = std::getenv("BASALT_GEMMA4_PLE_DISK");
         if (disk && std::string(disk) == "1") {
             const TensorRef* t = pack_.find("per_layer_token_embd.weight");
-            if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16");
-            ple_set_disk(fd_, t->offset, V);
+            if (iq_) {
+                if (!t || !basalt::kernels::embed_type_supported(t->type))
+                    return fail("per_layer_token_embd.weight has unsupported type");
+                const size_t rb = basalt::kernels::iq_row_bytes(t->type, W);
+                if (t->bytes != (uint64_t) rb * (uint64_t) V)
+                    return fail("per_layer_token_embd.weight has unexpected size");
+                ple_type_ = t->type;
+                ple_bytes_ = t->bytes;
+                ple_set_disk_typed(fd_, t->offset, V, rb);
+            } else {
+                if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16");
+                ple_set_disk(fd_, t->offset, V);
+            }
+        } else if (iq_) {
+            if (!iq_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_,
+                          ple_type_, ple_bytes_, err))
+                return fail(err);
         } else if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err)) {
             return fail(err);
         }
@@ -367,7 +461,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             !(ple_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err)))
             return fail(err);
     }
-    if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
+    if (iq_) {
+        head_.w = reinterpret_cast<const uint8_t*>(embd_dev_);
+        head_.scale = nullptr;
+        head_.rows = V;
+        head_.K = E;
+        head_.gguf_type = embd_type_;
+    } else if (!mat("output", V, E, reads, file, head_, err, true)) {
+        return fail(err);
+    }
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
     mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
@@ -531,7 +633,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what that leaves), and
     // with --kv-pool full|N the floor held beside it; the slots past the first are made in attach while the card has room
     pool_spare_ = spare;
-    const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess) + spare + kSessionOwn +
+    const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess, iq_) + spare + kSessionOwn +
                               (session_bytes(g, want, kv_) - kSessionFixed);
     // --kv-pool full|N: the floor's pages (past the first conversation's, which `one_conv` counts) come before the expert
     // tier, which keeps its least placement beside them; a floor past what the card has left for it is refused with the
@@ -566,12 +668,13 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       (double) tier_->ram_bytes() / (double) kGiB);
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
+                      (double) weight_bytes_ / (double) kGiB, iq_ ? "i-quant" : mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
+                      (double) embedding_bytes() / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     if (g.n_ple > 0)
         basalt::log::info("basalt gemma4", "per-layer embeddings: %d values a layer, token table %.2f GiB in %s", g.n_ple,
-                          (double) V * g.n_layers * g.n_ple * 2 / (double) kGiB, ple_host_ ? "RAM" : "VRAM");
+                          (double) (ple_bytes_ ? ple_bytes_ : (uint64_t) V * g.n_layers * g.n_ple * 2) / (double) kGiB,
+                          ple_dev_ ? (ple_host_ ? "RAM" : "VRAM") : "disk");
     return {};
 }
 
@@ -782,12 +885,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const int64_t n_ff_pad = (int64_t) down0->shape[0];
     const bool mlp_nvfp4 = down0->type == kTypeNvfp4Planes;
+    const TensorRef* emb0 = pack.find("token_embd.weight");
+    const TensorRef* q0 = pack.find("blk.0.attn_q.weight");
+    const bool iq = (emb0 && emb0->type != kTypeBF16) || (q0 && q0->type != kTypeF8 && q0->type != kTypeNvfp4Planes);
     bool mxfp8 = false;
     for (const ExpertLayer& el : pack.experts) mxfp8 = mxfp8 || el.gu_type == kTypeMxfp8;
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib * kMiB;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess);
+    const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess, iq);
     const uint64_t conv = kSessionOwn + (session_bytes(g, want, kv) - kSessionFixed);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
@@ -795,7 +901,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv_per_token = full_position_bytes(g, kv);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
-    const uint64_t attach_b = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess);
+    const uint64_t attach_b = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess, iq);
     uint64_t extra = 0;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);

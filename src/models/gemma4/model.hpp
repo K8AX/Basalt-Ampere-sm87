@@ -31,7 +31,20 @@ struct Mat {
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
     basalt::kernels::wgemm::Format fmt = basalt::kernels::wgemm::Format::F8;
+    int gguf_type = -1;   ///< >= 0: raw GGUF/i-quant tensor read via native_mmvq / iq_mmvq
 };
+
+// Pure-CUDA i-quant glue helpers defined in src/models/gemma4/kernels/glue.cu.
+void ple_set_disk_typed(int fd, uint64_t offset, int64_t vocab, size_t row_bytes);
+void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream);
+void scale_f32(float* x, int64_t n, float scale, void* stream);
+void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
+void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream);
+void bf16_to_q8_1(const void* src, int rows, int width, void* xq, void* stream);
+void gelu_mul_q8_1(const float* g, const float* u, int rows, int n, int64_t ld, void* xq, void* stream);
+void ple_gate_mul_q8_1(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* xq, void* stream);
+void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
+                     float eps, int rows, int n_layers, int width, void* stream);
 
 struct LayerWeights {
     LayerShape sh;
@@ -107,6 +120,9 @@ public:
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
+    bool iq() const { return iq_; }                           ///< raw GGUF/i-quant weights (no FP8 scales)
+    int embedding_type() const { return embd_type_; }
+    int ple_type() const { return ple_type_; }
     KvType kv_type() const { return kv_; }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -134,9 +150,9 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
-    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
+    uint64_t embedding_bytes() const { return embd_bytes_ ? embd_bytes_ : (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
-    uint64_t ple_bytes() const { return ple_dev_ ? (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2 : 0; }   ///< the per-layer token table
+    uint64_t ple_bytes() const { return ple_dev_ ? (ple_bytes_ ? ple_bytes_ : (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2) : 0; }
     bool ple_in_ram() const { return ple_host_ != nullptr; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
@@ -184,6 +200,9 @@ private:
              bool per_row = false, bool nvfp4 = false);
     void* device_buf(uint64_t bytes);
     /// A BF16 table [rows][width] in mapped host memory (VRAM when pinning fails), its read queued; `host`, `dev` as MappedTable's.
+    bool iq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool iq_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
+                  uint16_t*& host, uint16_t*& dev, int& type, uint64_t& bytes, std::string& err);
     bool bf16_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
                     uint16_t*& host, uint16_t*& dev, std::string& err);
 
@@ -204,6 +223,11 @@ private:
     RopeTab rope_swa_, rope_full_;
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
+    bool iq_ = false;
+    int embd_type_ = 30;
+    int ple_type_ = 30;
+    uint64_t embd_bytes_ = 0;
+    uint64_t ple_bytes_ = 0;
     uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
     std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
     KvType kv_ = KvType::F16;
@@ -224,11 +248,11 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions);
+uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions, bool iq = false);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool, one allocation each as they are made:
 /// the forward's scratch and the prompt path's buffers the first session makes, and every session's own buffers (the
 /// drafter's chain with `drafter`, the picks, the logprobs' rows). The attach-time KV check's input in --gpu-plan.
-uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions);
+uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions, bool iq = false);
 /// With the KV pool: a session's fixed region of it (its logits, the drafter's taps), mapped while it holds a conversation.
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone, the one the start holds and

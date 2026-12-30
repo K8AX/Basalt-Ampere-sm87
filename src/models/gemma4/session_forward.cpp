@@ -4,6 +4,7 @@
 
 #include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cmath>
 
@@ -111,6 +112,10 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows) {
 }
 
 void Session::product(const Mat& m, float* y, int64_t ld_y, int rows) {
+    if (m.gguf_type >= 0) {
+        bk::native_mmvq(m.gguf_type, m.w, x_->iq_q, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
     wg::Call c;
     c.fmt = m.fmt;
     c.K = m.K;
@@ -128,15 +133,28 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     const int32_t* tok = x.io;
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
-    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    const bool iq = m_.iq();
+    if (iq) {
+        const int et = m_.embedding_type();
+        bk::iq_embed_rows(et, m_.embedding(), bk::iq_row_bytes(et, E), tok, rows, E, x.x, stream_);
+        scale_f32(x.x, (int64_t) rows * E, g_.embed_scale, stream_);
+    } else {
+        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    }
     if (g_.n_ple > 0) ple_inputs(rows);
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+    if (iq) bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.iq_x, stream_);
+    else wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act (or x.iq_x for i-quant)
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         const bool own = g_.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
-        {
+        if (iq) {
+            bk::quantize_q8_1_rows(x.iq_x, rows, E, x.iq_q, stream_);
+            product(w.q, x.q, qd, rows);
+            if (own) product(w.k, x.k, kd, rows);
+            if (own && !s.one) product(w.v, x.v, kd, rows);
+        } else {
             wg::Call c;
             c.fmt = wg::Format::F8;
             c.K = E;
@@ -169,6 +187,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         a.scratch = x.attn_scr;
         a.act = x.act;
         attn_rows(a, qd, rows);
+        if (iq) bf16_to_q8_1(x.act, rows, (int) qd, x.iq_q, stream_);
         product(w.o, x.tmp, E, rows);
         // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
@@ -194,8 +213,14 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             cudaEventRecord(join_ev_, moe_stream_);
             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
-        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        {
+        if (iq) {
+            bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.iq_x, stream_);
+            bk::quantize_q8_1_rows(x.iq_x, rows, E, x.iq_q, stream_);
+            product(w.gate, x.g, F, rows);
+            product(w.up, x.u, F, rows);
+            gelu_mul_q8_1(x.g, x.u, rows, g_.n_ff, F, x.iq_q, stream_);
+        } else {
+            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
             wg::Call c;
             c.fmt = w.gate.fmt;
             c.K = E;
@@ -203,8 +228,8 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
             c.n = 2;
             wg::gemm(c, x.act, rows, x.ws, stream_);
+            gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         }
-        gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
         if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
         if (g_.n_ple > 0) {   // the per-layer input comes between the feed-forward's residual and the layer scalar
@@ -213,7 +238,9 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             fe = ple_layer(l, rows);
         }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = m_.layer(l + 1).attn_norm;
+            if (iq) fe.xn = x.iq_x;
+            else fe.act = x.act;
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
@@ -221,8 +248,11 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     }
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    {
+    if (iq) {
+        bk::quantize_q8_1_rows(x.xn + (size_t) (rows - head) * E, head, E, x.iq_q, stream_);
+        product(m_.head(), logits, (int64_t) g_.n_vocab, head);
+    } else {
+        wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
         const Mat& hm = m_.head();
         wg::Call c;
         c.fmt = wg::Format::F8;
@@ -241,6 +271,19 @@ void Session::ple_inputs(int rows) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const Mat& m = m_.ple_model_proj();
+    if (m_.iq()) {
+        bk::quantize_q8_1_rows(x.x, rows, E, x.iq_q, stream_);
+        product(m, x.ple, m.rows, rows);
+        const void* tab = m_.ple_table();
+        const int32_t* tok = x.io;
+        if (!tab) ple_disk_stage(tab, tok, rows, g_.n_layers, g_.n_ple, stream_);
+        const int pt = m_.ple_type();
+        const int64_t tw = (int64_t) g_.n_layers * g_.n_ple;
+        bk::iq_embed_rows(pt, tab, bk::iq_row_bytes(pt, tw), tok, rows, tw, x.iq_ple_tmp, stream_);
+        ple_combine_f32(x.ple, x.iq_ple_tmp, m_.ple_proj_norm(), 1.f / std::sqrt((float) E), g_.ple_scale, g_.rms_eps, rows,
+                        g_.n_layers, g_.n_ple, stream_);
+        return;
+    }
     wg::pack(x.x, E, E, rows, x.act, stream_);
     wg::Call c;
     c.fmt = wg::Format::F8;
@@ -258,10 +301,15 @@ FfnEnd Session::ple_layer(int l, int rows) {
     Shared& x = *x_;
     const LayerWeights& w = m_.layer(l);
     const int E = g_.n_embd, n = g_.n_ple;
-    wg::pack(x.x, E, E, rows, x.act, stream_);
+    if (m_.iq()) bk::quantize_q8_1_rows(x.x, rows, E, x.iq_q, stream_);
+    else wg::pack(x.x, E, E, rows, x.act, stream_);
     product(w.ple_gate, x.g, n, rows);
-    ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
-    wg::pack(x.g, n, n, rows, x.act, stream_);
+    if (m_.iq()) {
+        ple_gate_mul_q8_1(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, x.iq_q, stream_);
+    } else {
+        ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
+        wg::pack(x.g, n, n, rows, x.act, stream_);
+    }
     product(w.ple_proj, x.tmp, E, rows);
     FfnEnd fe;
     fe.x = x.x, fe.mlp = x.tmp, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = g_.rms_eps;

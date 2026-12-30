@@ -598,7 +598,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
-        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
+        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, iq_);
         vision_room = region > lent ? region - lent : 0;
         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
         basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "

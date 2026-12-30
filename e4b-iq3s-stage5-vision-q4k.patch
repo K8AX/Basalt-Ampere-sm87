@@ -1,0 +1,180 @@
+--- a/src/vision/clip_file.cpp
++++ b/src/vision/clip_file.cpp
+@@ -16,6 +16,71 @@ namespace basalt::vision {
+ 
+ namespace {
+ 
++inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) {
++        *d = q[j] & 63;
++        *m = q[j + 4] & 63;
++    } else {
++        *d = (uint8_t) ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
++        *m = (uint8_t) ((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
++    }
++}
++
++void dequant_q4_k(const uint8_t* src, size_t n, float* dst) {
++    const size_t nb = n / 256;
++    for (size_t i = 0; i < nb; ++i) {
++        const uint8_t* blk = src + i * 144;
++        uint16_t dh, dmh;
++        std::memcpy(&dh, blk, 2);
++        std::memcpy(&dmh, blk + 2, 2);
++        const float d = kernels::f32_from_f16(dh);
++        const float dm = kernels::f32_from_f16(dmh);
++        const uint8_t* scales = blk + 4;
++        const uint8_t* q = blk + 16;
++        float* y = dst + i * 256;
++        int is = 0;
++        for (int j = 0; j < 256; j += 64) {
++            uint8_t sc, m;
++            get_scale_min_k4(is + 0, scales, &sc, &m);
++            const float d1 = d * sc, m1 = dm * m;
++            get_scale_min_k4(is + 1, scales, &sc, &m);
++            const float d2 = d * sc, m2 = dm * m;
++            for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
++            for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
++            q += 32;
++            is += 2;
++        }
++    }
++}
++
++void dequant_q6_k(const uint8_t* src, size_t n, float* dst) {
++    const size_t nb = n / 256;
++    for (size_t i = 0; i < nb; ++i) {
++        const uint8_t* blk = src + i * 210;
++        const uint8_t* ql = blk;
++        const uint8_t* qh = blk + 128;
++        const int8_t* sc = (const int8_t*) (blk + 192);
++        uint16_t dh;
++        std::memcpy(&dh, blk + 208, 2);
++        const float d = kernels::f32_from_f16(dh);
++        float* y = dst + i * 256;
++        for (int m = 0; m < 256; m += 128) {
++            for (int l = 0; l < 32; ++l) {
++                const int is = l / 16;
++                const int8_t q1 = (int8_t) ((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
++                const int8_t q2 = (int8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
++                const int8_t q3 = (int8_t) ((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
++                const int8_t q4 = (int8_t) ((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
++                y[l +  0] = d * sc[is + 0] * q1;
++                y[l + 32] = d * sc[is + 2] * q2;
++                y[l + 64] = d * sc[is + 4] * q3;
++                y[l + 96] = d * sc[is + 6] * q4;
++            }
++            y += 128; ql += 64; qh += 32; sc += 8;
++        }
++    }
++}
++
+ struct Cursor {
+     const uint8_t* p;
+     const uint8_t* end;
+@@ -196,16 +253,24 @@ bool ClipFile::read(const core::FileRange& range, Metadata& kv, std::string& err
+         TensorRef r;
+         r.name = t.name;
+         r.type = t.type;
+         r.ne = t.ne;
+-        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
+-        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+         uint64_t elems = 1;
+         for (int64_t d : r.ne) {
+             if (d <= 0 || (uint64_t) d > UINT64_MAX / elems) return fail("tensor " + t.name + " has invalid dimensions");
+             elems *= (uint64_t) d;
+         }
+-        if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
+-        r.bytes = (size_t) (elems * esz);
++        if (t.type == 12 || t.type == 14) {
++            if (elems % 256 != 0) return fail("tensor " + t.name + " size is not a multiple of 256");
++            const uint64_t bsz = t.type == 12 ? 144u : 210u;
++            const uint64_t nb = elems / 256;
++            if (nb > avail / bsz) return fail("tensor " + t.name + " runs past the end of the file");
++            r.bytes = (size_t) (nb * bsz);
++        } else {
++            const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
++            if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
++            if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
++            r.bytes = (size_t) (elems * esz);
++        }
+         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)
+             return fail("tensor " + t.name + " runs past the end of the file");
+         r.data = base + data0 + (size_t) t.off;
+@@ -221,28 +290,51 @@ const TensorRef* ClipFile::find(const std::string& name) const {
+ const TensorRef* ClipFile::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {
+     const TensorRef* t = find(name);
+     if (!t) { err = "the projector has no tensor " + name; return nullptr; }
+-    if (t->type == 1 && (type == 30 || type == 0) && t->elems() == elems) {
++    if ((t->type == 1 || t->type == 12 || t->type == 14) && (type == 30 || type == 0) && t->elems() == elems) {
+         std::lock_guard<std::mutex> lock(conversion_mu_);
+         const auto key = std::make_pair(name, type);
+         if (auto it = converted_.find(key); it != converted_.end()) return &it->second.ref;
+         Converted copy;
+         copy.ref = *t;
+         copy.ref.type = type;
+         const size_t n = (size_t) elems;
+-        auto read = [&](size_t i) {
+-            uint16_t h;
+-            std::memcpy(&h, (const uint8_t*) t->data + 2 * i, sizeof h);
+-            return kernels::f32_from_f16(h);
+-        };
+-        if (type == 30) {
+-            copy.bf16.resize(n);
+-            for (size_t i = 0; i < n; ++i) copy.bf16[i] = kernels::bf16_from_f32(read(i));
+-            copy.ref.data = copy.bf16.data();
++        if (t->type == 12 || t->type == 14) {
++            std::vector<float> tmp;
++            float* dst = nullptr;
++            if (type == 0) {
++                copy.f32.resize(n);
++                dst = copy.f32.data();
++            } else {
++                tmp.resize(n);
++                dst = tmp.data();
++            }
++            if (t->type == 12) dequant_q4_k((const uint8_t*) t->data, n, dst);
++            else               dequant_q6_k((const uint8_t*) t->data, n, dst);
++            if (type == 30) {
++                copy.bf16.resize(n);
++                for (size_t i = 0; i < n; ++i) copy.bf16[i] = kernels::bf16_from_f32(tmp[i]);
++                copy.ref.data = copy.bf16.data();
++                copy.ref.bytes = n * sizeof(uint16_t);
++            } else {
++                copy.ref.data = copy.f32.data();
++                copy.ref.bytes = n * sizeof(float);
++            }
+         } else {
+-            copy.f32.resize(n);
+-            for (size_t i = 0; i < n; ++i) copy.f32[i] = read(i);
+-            copy.ref.data = copy.f32.data();
+-            copy.ref.bytes = n * sizeof(float);
++            auto read = [&](size_t i) {
++                uint16_t h;
++                std::memcpy(&h, (const uint8_t*) t->data + 2 * i, sizeof h);
++                return kernels::f32_from_f16(h);
++            };
++            if (type == 30) {
++                copy.bf16.resize(n);
++                for (size_t i = 0; i < n; ++i) copy.bf16[i] = kernels::bf16_from_f32(read(i));
++                copy.ref.data = copy.bf16.data();
++            } else {
++                copy.f32.resize(n);
++                for (size_t i = 0; i < n; ++i) copy.f32[i] = read(i);
++                copy.ref.data = copy.f32.data();
++                copy.ref.bytes = n * sizeof(float);
++            }
+         }
+         return &converted_.emplace(key, std::move(copy)).first->second.ref;
+     }
+--- a/src/models/gemma4/model.cpp
++++ b/src/models/gemma4/model.cpp
+@@ -598,7 +598,7 @@ bool Gemma4Model::load(const LoadRequest& req, std::string& err) {
+         if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
+         basalt::core::gpu_mem_info(&after, &total);
+         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
+-        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
++        const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, iq_);
+         vision_room = region > lent ? region - lent : 0;
+         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
+         basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "

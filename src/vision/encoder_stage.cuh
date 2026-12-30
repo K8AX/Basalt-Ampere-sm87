@@ -272,8 +272,10 @@ inline bool CudaEncoder::Impl::stage_pool(const Mmproj& m, bool pinned, std::str
         for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
     } else ok = false;
     f32(o_pos, "v.position_embd.weight", (int64_t) 2 * tables * E);
-    f32(o_stdb, "v.std_bias", E);
-    f32(o_stds, "v.std_scale", E);
+    if (m.find("v.std_bias")) f32(o_stdb, "v.std_bias", E);
+    else std::memset(image + o_stdb, 0, (size_t) E * sizeof(float));
+    if (m.find("v.std_scale")) f32(o_stds, "v.std_scale", E);
+    else { float* sc = (float*) (image + o_stds); for (int64_t i = 0; i < E; ++i) sc[i] = 1.f; }
     b16(o_wm2, "mm.input_projection.weight", (int64_t) E * proj);
     pool_clamps.assign(layers, {});
     for (int l = 0; ok && l < layers; ++l) {

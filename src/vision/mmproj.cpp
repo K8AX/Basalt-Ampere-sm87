@@ -52,6 +52,10 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
     hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
+    if (projector_ == "gemma4v") {
+        if (!kv.count("clip.vision.spatial_merge_size") && !kv.count("clip.vision.projector.scale_factor")) hp_.merge = 3;
+        if (!(hp_.rope_theta > 0.f)) hp_.rope_theta = 100.f;
+    }
     if (!err.empty()) {
         release();
         return false;

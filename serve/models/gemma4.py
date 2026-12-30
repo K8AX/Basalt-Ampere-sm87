@@ -166,6 +166,7 @@ class Gemma4Parser:
             self.state = "between"
         self.buf = ""
         self.stream_tools = stream_tools
+        self.stray = False
         self.calls = bool(tools)        # no tools offered (none in the request, or tool_choice "none"): no calls
         self.fresh = self.state == "reasoning"   # the thinking's own opening may still arrive
         self.sub = "name"               # inside a call: name | key | value | string | after | tail | skip
@@ -234,12 +235,19 @@ class Gemma4Parser:
                 self.state = state
                 return True
         end = self.buf.find(CLOSE)
+        call = self.buf.find(CALL) if self.calls else -1
+        if call >= 0 and (end < 0 or call < end):
+            if call:
+                out.append(Event("reasoning", self.buf[:call]))
+            self.buf, self.state, self.sub = self.buf[call + len(CALL):], "call", "name"
+            self.stray = True
+            return True
         if end >= 0:
             if end:
                 out.append(Event("reasoning", self.buf[:end]))
             self.buf, self.state = self.buf[end + len(CLOSE):], "content"
             return True
-        keep = frontend.hold_back(self.buf, (CLOSE,))
+        keep = frontend.hold_back(self.buf, (CLOSE, CALL) if self.calls else (CLOSE,))
         if len(self.buf) > keep:
             out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
@@ -247,6 +255,8 @@ class Gemma4Parser:
 
     def _content(self, out: list) -> bool:
         tags = (CHANNEL, CALL) if self.calls else (CHANNEL,)
+        if self.stray:
+            tags += (CLOSE,)
         found = [(i, t) for t in tags if (i := self.buf.find(t)) >= 0]
         if not found:
             keep = frontend.hold_back(self.buf, tags)
@@ -258,6 +268,9 @@ class Gemma4Parser:
         if at:
             out.append(Event("content", self.buf[:at]))
         rest = self.buf[at:]
+        if tag == CLOSE:
+            self.buf = rest[len(CLOSE):]
+            return True
         if tag == CALL:
             self.buf, self.state, self.sub = rest[len(CALL):], "call", "name"
             return True
@@ -435,7 +448,7 @@ class Gemma4Parser:
                 self.call = None
             elif self.sub == "name" and self.buf.strip():
                 out.append(Event("content", CALL + self.buf))
-        elif self.buf:
+        elif self.buf and not (self.stray and self.buf == CHANNEL):
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
         self.buf = ""
         return out

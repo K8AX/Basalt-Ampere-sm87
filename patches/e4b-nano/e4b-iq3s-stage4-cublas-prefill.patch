@@ -1,0 +1,168 @@
+diff '--color=auto' -ruN a/src/models/gemma4/kernels/glue.cu b/src/models/gemma4/kernels/glue.cu
+--- a/src/models/gemma4/kernels/glue.cu	2026-12-30 00:32:16.106126492 +0000
++++ b/src/models/gemma4/kernels/glue.cu	2026-12-30 00:36:52.142055440 +0000
+@@ -613,6 +613,18 @@
+     check("scale_f32");
+ }
+ 
++__global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
++        dst[i] = __float2half_rn(src[i]);
++}
++
++void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream) {
++    if (n <= 0) return;
++    f32_to_f16_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
++        src, reinterpret_cast<__half*>(dst), n);
++    check("f32_to_f16");
++}
++
+ void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream) {
+     if (n <= 0) return;
+     bf16_to_f32_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+diff '--color=auto' -ruN a/src/models/gemma4/model.hpp b/src/models/gemma4/model.hpp
+--- a/src/models/gemma4/model.hpp	2026-12-30 00:32:16.107126492 +0000
++++ b/src/models/gemma4/model.hpp	2026-12-30 00:36:52.143055440 +0000
+@@ -38,6 +38,7 @@
+ void ple_set_disk_typed(int fd, uint64_t offset, int64_t vocab, size_t row_bytes);
+ void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream);
+ void scale_f32(float* x, int64_t n, float scale, void* stream);
++void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
+ void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream);
+ void bf16_to_q8_1(const void* src, int rows, int width, void* xq, void* stream);
+ void gelu_mul_q8_1(const float* g, const float* u, int rows, int n, int64_t ld, void* xq, void* stream);
+diff '--color=auto' -ruN a/src/models/gemma4/prompt.cpp b/src/models/gemma4/prompt.cpp
+--- a/src/models/gemma4/prompt.cpp	2026-12-30 00:32:16.107126492 +0000
++++ b/src/models/gemma4/prompt.cpp	2026-12-30 00:36:52.143055440 +0000
+@@ -7,6 +7,7 @@
+ #include "basalt/kernels/expert_plan.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
++#include <cublas_v2.h>
+ #include "basalt/kernels/router.hpp"
+ #include "basalt/kernels/row_norm.hpp"
+ #include "basalt/prefill/fp4_dense.hpp"
+@@ -61,6 +62,9 @@
+     if (iq) {
+         iq_q_ = c.take<uint8_t>(C * (maxk / 32) * 36);
+         iq_ple_tmp_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
++        const size_t w_max = std::max({E * qmax, E * (size_t) F, E * (size_t) g.n_ple});
++        iq_w16_ = c.take<uint16_t>(w_max);
++        iq_x16_ = c.take<uint16_t>(C * maxk);
+     }
+     // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
+@@ -108,6 +112,7 @@
+     if (beside_) cudaStreamDestroy(beside_);
+     if (staged_) cudaEventDestroy(staged_);
+     if (io_h_) cudaFreeHost(io_h_);
++    if (iq_cublas_) cublasDestroy(static_cast<cublasHandle_t>(iq_cublas_));
+     if (base_) cudaFree(base_);
+ }
+ 
+@@ -141,6 +146,13 @@
+         err = "cannot create the prompt path's MoE stream";
+         return false;
+     }
++    if (m.iq() && !iq_cublas_) {
++        cublasHandle_t h = nullptr;
++        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
++            cublasSetMathMode(h, CUBLAS_TENSOR_OP_MATH);
++            iq_cublas_ = h;
++        }
++    }
+     return unpark(err);
+ }
+ 
+@@ -364,13 +376,32 @@
+         const LayerShape& s = w.sh;
+         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+         const bool own = g.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
++        // helper: dequant weight to FP16 and multiply x16[rows, K] * W^T[K, out] -> y[rows, out] via cuBLAS Tensor Cores
++        const auto iq_gemm = [&](const Mat& mat, const uint16_t* x16, float* y) {
++            cublasHandle_t h = static_cast<cublasHandle_t>(iq_cublas_);
++            cublasSetStream(h, st);
++            bk::iq_dequant_f16(mat.gguf_type, mat.w, mat.rows * mat.K, iq_w16_, st);
++            const float alpha = 1.0f, beta = 0.0f;
++            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) mat.rows, rows, (int) mat.K,
++                         &alpha, iq_w16_, CUDA_R_16F, (int) mat.K, x16, CUDA_R_16F, (int) mat.K,
++                         &beta, y, CUDA_R_32F, (int) mat.rows,
++                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++        };
++        const bool use_tc = m.iq() && iq_cublas_ && iq_w16_ && iq_x16_ && rows >= 16;
+         // attention
+         if (m.iq()) {
+             bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
+-            bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
+-            bk::native_mmvq(w.q.gguf_type, w.q.w, iq_q_, q_, E, (int) qd, rows, st);
+-            if (own) bk::native_mmvq(w.k.gguf_type, w.k.w, iq_q_, k_, E, (int) kd, rows, st);
+-            if (own && !s.one) bk::native_mmvq(w.v.gguf_type, w.v.w, iq_q_, v_, E, (int) kd, rows, st);
++            if (use_tc && bk::iq_supported(w.q.gguf_type)) {
++                f32_to_f16(xn_, iq_x16_, (int64_t) rows * E, st);
++                iq_gemm(w.q, iq_x16_, q_);
++                if (own) iq_gemm(w.k, iq_x16_, k_);
++                if (own && !s.one) iq_gemm(w.v, iq_x16_, v_);
++            } else {
++                bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
++                bk::native_mmvq(w.q.gguf_type, w.q.w, iq_q_, q_, E, (int) qd, rows, st);
++                if (own) bk::native_mmvq(w.k.gguf_type, w.k.w, iq_q_, k_, E, (int) kd, rows, st);
++                if (own && !s.one) bk::native_mmvq(w.v.gguf_type, w.v.w, iq_q_, v_, E, (int) kd, rows, st);
++            }
+         } else {
+             fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+             const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+@@ -399,8 +430,13 @@
+         a.out = q_;   // the projections are spent
+         attn_prompt(a, rows, st);
+         if (m.iq()) {
+-            bk::quantize_q8_1_rows(q_, rows, qd, iq_q_, st);
+-            bk::native_mmvq(w.o.gguf_type, w.o.w, iq_q_, tmp_, (int) qd, E, rows, st);
++            if (use_tc && bk::iq_supported(w.o.gguf_type)) {
++                f32_to_f16(q_, iq_x16_, (int64_t) rows * qd, st);
++                iq_gemm(w.o, iq_x16_, tmp_);
++            } else {
++                bk::quantize_q8_1_rows(q_, rows, qd, iq_q_, st);
++                bk::native_mmvq(w.o.gguf_type, w.o.w, iq_q_, tmp_, (int) qd, E, rows, st);
++            }
+         } else {
+             fp8::quantize(q_, rows, qd, qd, act_, st);
+             fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+@@ -460,11 +496,20 @@
+         // the dense MLP runs concurrently on st while routed MoE executes on moe_
+         if (m.iq()) {
+             bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
+-            bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
+-            bk::native_mmvq(w.gate.gguf_type, w.gate.w, iq_q_, g_, E, (int) F, rows, st);
+-            bk::native_mmvq(w.up.gguf_type, w.up.w, iq_q_, u_, E, (int) F, rows, st);
+-            gelu_mul_q8_1(g_, u_, rows, g.n_ff, F, iq_q_, st);
+-            bk::native_mmvq(w.down.gguf_type, w.down.w, iq_q_, mlp_, (int) F, E, rows, st);
++            if (use_tc && bk::iq_supported(w.gate.gguf_type) && bk::iq_supported(w.up.gguf_type) && bk::iq_supported(w.down.gguf_type)) {
++                f32_to_f16(xn_, iq_x16_, (int64_t) rows * E, st);
++                iq_gemm(w.gate, iq_x16_, g_);
++                iq_gemm(w.up, iq_x16_, u_);
++                gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
++                f32_to_f16(g_, iq_x16_, (int64_t) rows * F, st);
++                iq_gemm(w.down, iq_x16_, mlp_);
++            } else {
++                bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
++                bk::native_mmvq(w.gate.gguf_type, w.gate.w, iq_q_, g_, E, (int) F, rows, st);
++                bk::native_mmvq(w.up.gguf_type, w.up.w, iq_q_, u_, E, (int) F, rows, st);
++                gelu_mul_q8_1(g_, u_, rows, g.n_ff, F, iq_q_, st);
++                bk::native_mmvq(w.down.gguf_type, w.down.w, iq_q_, mlp_, (int) F, E, rows, st);
++            }
+         } else if (m.mlp_nvfp4()) {
+             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
+             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
+diff '--color=auto' -ruN a/src/models/gemma4/prompt.hpp b/src/models/gemma4/prompt.hpp
+--- a/src/models/gemma4/prompt.hpp	2026-12-30 00:32:16.072126502 +0000
++++ b/src/models/gemma4/prompt.hpp	2026-12-30 00:36:52.143055440 +0000
+@@ -77,6 +77,9 @@
+     void* act_ = nullptr;                                                     // FP8 activations
+     void* iq_q_ = nullptr;                                                    // i-quant q8_1 activations
+     float* iq_ple_tmp_ = nullptr;                                             // i-quant PLE dequant scratch
++    uint16_t* iq_w16_ = nullptr;                                              // dequantized FP16 weight tile for cuBLAS prefill
++    uint16_t* iq_x16_ = nullptr;                                              // FP16 activations for cuBLAS prefill
++    void* iq_cublas_ = nullptr;                                               // cublasHandle_t (opaque to keep header light)
+     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
+     float* gsm_ = nullptr;                                                    // and their token scales [C]
+     float *rlog_ = nullptr, *rw_ = nullptr;

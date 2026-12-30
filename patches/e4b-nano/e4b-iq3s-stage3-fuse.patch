@@ -1,0 +1,217 @@
+diff '--color=auto' -ruN a/src/models/gemma4/kernels/glue.cu b/src/models/gemma4/kernels/glue.cu
+--- a/src/models/gemma4/kernels/glue.cu	2026-12-30 00:32:16.064126505 +0000
++++ b/src/models/gemma4/kernels/glue.cu	2026-12-30 00:32:16.106126492 +0000
+@@ -13,6 +13,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <cmath>
++#include <cstring>
+ #include <map>
+ #include <mutex>
+ #include <vector>
+@@ -507,23 +508,48 @@
+     int64_t vocab = 0;
+ };
+ #ifndef _WIN32
++constexpr size_t kPleCacheSlots = 8192;   // direct-mapped host cache (~69 MiB for Q6_K E4B)
++struct PleCache {
++    std::vector<int32_t> tags;
++    std::vector<char> data;
++    size_t row_bytes = 0;
++    uint64_t offset = 0;
++    int fd = -1;
++    std::mutex mu;
++} ple_cache;
++
+ void CUDART_CB ple_read(void* p) {
+     PleStage& s = *static_cast<PleStage*>(p);
++    std::lock_guard<std::mutex> lock(ple_cache.mu);
++    if (ple_cache.fd != s.fd || ple_cache.offset != s.offset || ple_cache.row_bytes != s.row_bytes) {
++        ple_cache.fd = s.fd;
++        ple_cache.offset = s.offset;
++        ple_cache.row_bytes = s.row_bytes;
++        ple_cache.tags.assign(kPleCacheSlots, -1);
++        ple_cache.data.resize(kPleCacheSlots * s.row_bytes);
++    }
+     for (int i = 0; i < s.n; ++i) {
+-        if (s.want[i] < 0 || s.want[i] >= s.vocab) {
++        const int32_t id = s.want[i];
++        if (id < 0 || id >= s.vocab) {
+             std::fprintf(stderr, "gemma4: ple token out of range\n");
+             std::abort();
+         }
+         char* dst = reinterpret_cast<char*>(s.rows) + (size_t) i * s.row_bytes;
+-        const off_t at = (off_t) (s.offset + (uint64_t) s.want[i] * s.row_bytes);
+-        for (size_t got = 0; got < s.row_bytes;) {
+-            const ssize_t n = pread(s.fd, dst + got, s.row_bytes - got, at + (off_t) got);
+-            if (n <= 0) {
+-                std::fprintf(stderr, "gemma4: reading the per-layer table failed\n");
+-                std::abort();
++        const size_t slot = (size_t) id & (kPleCacheSlots - 1);
++        char* entry = ple_cache.data.data() + slot * s.row_bytes;
++        if (ple_cache.tags[slot] != id) {
++            const off_t at = (off_t) (s.offset + (uint64_t) id * s.row_bytes);
++            for (size_t got = 0; got < s.row_bytes;) {
++                const ssize_t n = pread(s.fd, entry + got, s.row_bytes - got, at + (off_t) got);
++                if (n <= 0) {
++                    std::fprintf(stderr, "gemma4: reading the per-layer table failed\n");
++                    std::abort();
++                }
++                got += (size_t) n;
+             }
+-            got += (size_t) n;
++            ple_cache.tags[slot] = id;
+         }
++        std::memcpy(dst, entry, s.row_bytes);
+     }
+ }
+ #endif
+@@ -594,6 +620,71 @@
+     check("bf16_to_f32");
+ }
+ 
++// Warp-per-q8_1-block fused quantizers (eliminates intermediate FP32 global-memory round-trips).
++__global__ void __launch_bounds__(kThreads) bf16_to_q8_1_kernel(const uint16_t* __restrict__ src, int width,
++                                                                 bk::Q81Fm* __restrict__ xq) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = width / 32;
++    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
++    if (b >= nb) return;
++    const float v = __uint_as_float((uint32_t) src[(size_t) r * width + b * 32 + lane] << 16);
++    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
++}
++
++__global__ void __launch_bounds__(kThreads) gelu_mul_q8_1_kernel(const float* __restrict__ g, const float* __restrict__ u,
++                                                                  int n, int64_t ld, bk::Q81Fm* __restrict__ xq) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = (int) (ld / 32);
++    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
++    if (b >= nb) return;
++    const int64_t i = (int64_t) b * 32 + lane;
++    const float v = i < n ? gelu_tanh(g[(size_t) r * ld + i]) * u[(size_t) r * ld + i] : 0.f;
++    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
++}
++
++__global__ void __launch_bounds__(kThreads) ple_gate_mul_q8_1_kernel(float* __restrict__ g, int64_t ld_g,
++                                                                      const float* __restrict__ in, int64_t ld_in,
++                                                                      int n, bk::Q81Fm* __restrict__ xq) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const int r = blockIdx.y, lane = threadIdx.x & 31, nb = n / 32;
++    const int b = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
++    if (b >= nb) return;
++    const int i = b * 32 + lane;
++    const float v = gelu_tanh(g[(size_t) r * ld_g + i]) * in[(size_t) r * ld_in + i];
++    g[(size_t) r * ld_g + i] = v;
++    bk::q8_1_store_fm(v, xq, (size_t) r * nb + b, lane);
++}
++
++void bf16_to_q8_1(const void* src, int rows, int width, void* xq, void* stream) {
++    if (rows <= 0) return;
++    if (width % 32) throw std::invalid_argument("gemma4 bf16_to_q8_1: width not a multiple of 32");
++    const int slices = (width / 32 + kThreads / 32 - 1) / (kThreads / 32);
++    bk::launch_pdl(bf16_to_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
++                   static_cast<const uint16_t*>(src), width, (bk::Q81Fm*) xq);
++    check("bf16_to_q8_1");
++}
++
++void gelu_mul_q8_1(const float* g, const float* u, int rows, int n, int64_t ld, void* xq, void* stream) {
++    if (rows <= 0) return;
++    if (ld % 32) throw std::invalid_argument("gemma4 gelu_mul_q8_1: width not a multiple of 32");
++    const int slices = ((int) (ld / 32) + kThreads / 32 - 1) / (kThreads / 32);
++    bk::launch_pdl(gelu_mul_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
++                   g, u, n, ld, (bk::Q81Fm*) xq);
++    check("gelu_mul_q8_1");
++}
++
++void ple_gate_mul_q8_1(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* xq, void* stream) {
++    if (rows <= 0) return;
++    if (n % 32) throw std::invalid_argument("gemma4 ple_gate_mul_q8_1: width not a multiple of 32");
++    const int slices = (n / 32 + kThreads / 32 - 1) / (kThreads / 32);
++    bk::launch_pdl(ple_gate_mul_q8_1_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
++                   g, ld_g, in, ld_in, n, (bk::Q81Fm*) xq);
++    check("ple_gate_mul_q8_1");
++}
++
+ void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
+                      float eps, int rows, int n_layers, int width, void* stream) {
+     if (rows <= 0) return;
+diff '--color=auto' -ruN a/src/models/gemma4/model.hpp b/src/models/gemma4/model.hpp
+--- a/src/models/gemma4/model.hpp	2026-12-30 00:32:16.064126505 +0000
++++ b/src/models/gemma4/model.hpp	2026-12-30 00:32:16.107126492 +0000
+@@ -39,6 +39,9 @@
+ void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream);
+ void scale_f32(float* x, int64_t n, float scale, void* stream);
+ void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream);
++void bf16_to_q8_1(const void* src, int rows, int width, void* xq, void* stream);
++void gelu_mul_q8_1(const float* g, const float* u, int rows, int n, int64_t ld, void* xq, void* stream);
++void ple_gate_mul_q8_1(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* xq, void* stream);
+ void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
+                      float eps, int rows, int n_layers, int width, void* stream);
+ 
+diff '--color=auto' -ruN a/src/models/gemma4/prompt.cpp b/src/models/gemma4/prompt.cpp
+--- a/src/models/gemma4/prompt.cpp	2026-12-30 00:32:16.062126505 +0000
++++ b/src/models/gemma4/prompt.cpp	2026-12-30 00:32:16.107126492 +0000
+@@ -332,8 +332,7 @@
+     if (m.iq()) {
+         bk::quantize_q8_1_rows(x_, rows, E, iq_q_, st);
+         bk::native_mmvq(w.ple_gate.gguf_type, w.ple_gate.w, iq_q_, g_, E, n, rows, st);
+-        ple_gate_mul(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, st);
+-        bk::quantize_q8_1_rows(g_, rows, n, iq_q_, st);
++        ple_gate_mul_q8_1(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, iq_q_, st);
+         bk::native_mmvq(w.ple_proj.gguf_type, w.ple_proj.w, iq_q_, mlp_, n, E, rows, st);
+         return;
+     }
+@@ -464,8 +463,7 @@
+             bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
+             bk::native_mmvq(w.gate.gguf_type, w.gate.w, iq_q_, g_, E, (int) F, rows, st);
+             bk::native_mmvq(w.up.gguf_type, w.up.w, iq_q_, u_, E, (int) F, rows, st);
+-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+-            bk::quantize_q8_1_rows(g_, rows, F, iq_q_, st);
++            gelu_mul_q8_1(g_, u_, rows, g.n_ff, F, iq_q_, st);
+             bk::native_mmvq(w.down.gguf_type, w.down.w, iq_q_, mlp_, (int) F, E, rows, st);
+         } else if (m.mlp_nvfp4()) {
+             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
+diff '--color=auto' -ruN a/src/models/gemma4/session_forward.cpp b/src/models/gemma4/session_forward.cpp
+--- a/src/models/gemma4/session_forward.cpp	2026-12-30 00:32:16.063126505 +0000
++++ b/src/models/gemma4/session_forward.cpp	2026-12-30 00:32:16.107126492 +0000
+@@ -187,10 +187,7 @@
+         a.scratch = x.attn_scr;
+         a.act = x.act;
+         attn_rows(a, qd, rows);
+-        if (iq) {
+-            bf16_to_f32(x.act, x.iq_x, (int64_t) rows * qd, stream_);
+-            bk::quantize_q8_1_rows(x.iq_x, rows, qd, x.iq_q, stream_);
+-        }
++        if (iq) bf16_to_q8_1(x.act, rows, (int) qd, x.iq_q, stream_);
+         product(w.o, x.tmp, E, rows);
+         // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
+         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+@@ -221,8 +218,7 @@
+             bk::quantize_q8_1_rows(x.iq_x, rows, E, x.iq_q, stream_);
+             product(w.gate, x.g, F, rows);
+             product(w.up, x.u, F, rows);
+-            gelu_mul(x.g, x.u, rows, g_.n_ff, F, F, x.iq_x, stream_);
+-            bk::quantize_q8_1_rows(x.iq_x, rows, F, x.iq_q, stream_);
++            gelu_mul_q8_1(x.g, x.u, rows, g_.n_ff, F, x.iq_q, stream_);
+         } else {
+             wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+             wg::Call c;
+@@ -308,9 +304,12 @@
+     if (m_.iq()) bk::quantize_q8_1_rows(x.x, rows, E, x.iq_q, stream_);
+     else wg::pack(x.x, E, E, rows, x.act, stream_);
+     product(w.ple_gate, x.g, n, rows);
+-    ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
+-    if (m_.iq()) bk::quantize_q8_1_rows(x.g, rows, n, x.iq_q, stream_);
+-    else wg::pack(x.g, n, n, rows, x.act, stream_);
++    if (m_.iq()) {
++        ple_gate_mul_q8_1(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, x.iq_q, stream_);
++    } else {
++        ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
++        wg::pack(x.g, n, n, rows, x.act, stream_);
++    }
+     product(w.ple_proj, x.tmp, E, rows);
+     FfnEnd fe;
+     fe.x = x.x, fe.mlp = x.tmp, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = g_.rms_eps;

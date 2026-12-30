@@ -1,0 +1,143 @@
+diff --git a/src/models/gemma4/model.cpp b/src/models/gemma4/model.cpp
+index 93ad6b7..1ab45b7 100644
+--- a/src/models/gemma4/model.cpp
++++ b/src/models/gemma4/model.cpp
+@@ -322,12 +322,45 @@ bool Gemma4Model::bf16_table(const std::string& name, int64_t rows, int64_t widt
+     return true;
+ }
+ 
++namespace {
++model::Result iq_report(const Pack& pack) {
++    uint64_t ram = 0, disk = 0;
++    int n = 0;
++    std::vector<std::string> names = {"token_embd.weight", "output_norm.weight", "per_layer_token_embd.weight",
++                                      "per_layer_model_proj.weight", "per_layer_proj_norm.weight"};
++    static const char* const per_layer[] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm",
++                                            "post_attention_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down", "post_ffw_norm",
++                                            "inp_gate", "proj", "post_norm"};
++    for (int l = 0; l < pack.geo.n_layers; ++l)
++        for (const char* p : per_layer) names.push_back("blk." + std::to_string(l) + "." + p + ".weight");
++    for (const std::string& name : names) {
++        const TensorRef* t = pack.find(name);
++        if (!t) continue;
++        const int type = (int) t->type;
++        if (type != kTypeF32 && type != kTypeBF16 && !basalt::kernels::iq_supported(type))
++            return {model::Status::Error, "gemma4: no kernel reads " + name + " (type " + std::to_string(type) + ")"};
++        (name == "per_layer_token_embd.weight" ? disk : ram) += t->bytes;
++        ++n;
++    }
++    char msg[256];
++    std::snprintf(msg, sizeof msg,
++                  "gemma4: i-quant pack OK: %d tensors readable, %.2f GiB of weights for memory, %.2f GiB per-layer table. "
++                  "Generation with i-quant weights is not implemented yet.",
++                  n, ram / 1073741824.0, disk / 1073741824.0);
++    return {model::Status::Error, msg};
++}
++}  // namespace
++
+ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
+                                 std::vector<std::unique_ptr<model::ModelSession>>&) {
+     if (req.paths.empty()) return {model::Status::Error, "gemma4: no model path"};
+     std::string err;
+     const std::string& path = req.paths.front();
+     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
++    {   // An i-quant pack (tools/convert/gemma4_iq_repack.py): check that every tensor has a reader, report, stop.
++        const TensorRef* e = pack_.find("token_embd.weight");
++        if (e && e->type != kTypeBF16) return iq_report(pack_);
++    }
+     flags_ = req;
+     cudaGetDevice(&device_);
+     kv_ = parse_kv(req.kv);
+diff --git a/tools/convert/gemma4_iq_repack.py b/tools/convert/gemma4_iq_repack.py
+new file mode 100644
+index 0000000..66d81e1
+--- /dev/null
++++ b/tools/convert/gemma4_iq_repack.py
+@@ -0,0 +1,87 @@
++#!/usr/bin/env python3
++"""Swap the FP8 weights of a Gemma 4 pack for the weights of an i-quant GGUF, without requantizing.
++
++    gemma4_iq_repack.py FP8_PACK.basalt MODEL.gguf OUT.basalt
++
++Tokenizer and settings come from the FP8 pack. Every tensor is copied byte for byte except Q4_0, rewritten as Q8_0,
++which holds each Q4_0 value exactly."""
++import json, pathlib, sys
++import numpy as np
++sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
++import model_file as M
++from gguf_reader import GGUFFile
++
++Q4_0, Q8_0 = 2, 8
++
++
++def q4_to_q8(raw: bytes) -> bytes:
++    b = np.frombuffer(raw, np.uint8).reshape(-1, 18)
++    out = np.empty((len(b), 34), np.uint8)
++    out[:, :2] = b[:, :2]                                     # the same fp16 scale
++    out[:, 2:18] = ((b[:, 2:] & 15).astype(np.int8) - 8).view(np.uint8)
++    out[:, 18:] = ((b[:, 2:] >> 4).astype(np.int8) - 8).view(np.uint8)
++    return out.tobytes()
++
++
++def sections(path):
++    with open(path, "rb") as f:
++        head = f.read(M.HEADER_BYTES)
++        magic, version, n, _, _, extra, _, _ = M.HEADER.unpack_from(head)
++        if magic != M.MAGIC or extra:
++            sys.exit(f"{path}: not a one-file basalt pack")
++        out = {}
++        for i in range(n):
++            name, off, size, *_ = M.ENTRY.unpack_from(head, M.HEADER.size + i * M.ENTRY.size)
++            out[name.rstrip(b"\0").decode()] = (off, size)
++    return out
++
++
++def main(pack, gguf_path, out):
++    secs = sections(pack)
++    with open(pack, "rb") as f:
++        f.seek(secs["meta"][0])
++        meta = json.loads(f.read(secs["meta"][1]))
++    g = GGUFFile(pathlib.Path(gguf_path))
++    src = {t.name: t for t in g.tensors}
++    base = g.data_start
++
++    names = [n for n in meta["tensors"] if not n.endswith(".scale") and n != "output.weight"]  # the head is tied
++    tens, parts = {}, []
++    for n in names:
++        key = n[:-len("layer_scalar")] + "layer_output_scale.weight" if n.endswith("layer_scalar") else n
++        if key not in src:
++            sys.exit(f"the GGUF has no tensor {key}")
++        t = src[key]
++        size, kind, label = t.expected_bytes(), t.type_id, t.type_name
++        want = int(np.prod(meta["tensors"][n]["shape"]))
++        if size is None or t.elements != want:
++            sys.exit(f"{key}: {t.elements} values, the pack expects {want}")
++        at = base + t.offset
++        if kind == Q4_0:
++            with open(gguf_path, "rb") as f:
++                f.seek(at)
++                data = q4_to_q8(f.read(size))
++            kind, label, size = Q8_0, "Q8_0", len(data)
++            parts.append(data)
++        else:
++            parts.append((str(gguf_path), at, size))
++        tens[n] = {"type": label, "type_id": kind, "shape": [int(x) for x in t.shape], "bytes": size}
++
++    w = M.ModelWriter(out, exclusive=True)
++    for name, (off, size) in secs.items():
++        if name == "gguf":
++            for n, o in zip(names, w.add_parts("gguf", parts)):
++                tens[n]["offset"] = o
++        elif name != "meta" and not name.endswith("/mmproj"):
++            w.add_file(name, pack, off, size)
++    meta["tensors"] = tens
++    meta["weights_from"] = pathlib.Path(gguf_path).name
++    w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
++    w.close()
++    print(f"done: {len(tens)} tensors, {pathlib.Path(out).stat().st_size / 2**30:.2f} GiB -> {out}")
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 4:
++        sys.exit(__doc__)
++    main(*sys.argv[1:])

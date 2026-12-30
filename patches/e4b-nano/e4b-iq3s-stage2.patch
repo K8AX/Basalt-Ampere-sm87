@@ -1,0 +1,883 @@
+diff '--color=auto' -ruN a/src/models/gemma4/kernels/glue.cu b/src/models/gemma4/kernels/glue.cu
+--- a/src/models/gemma4/kernels/glue.cu	2026-12-30 00:14:01.925079732 +0000
++++ b/src/models/gemma4/kernels/glue.cu	2026-12-30 00:15:48.407047156 +0000
+@@ -377,6 +377,38 @@
+ 
+ }  // namespace
+ 
++__global__ void scale_f32_kernel(float* __restrict__ x, int64_t n, float scale) {
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
++        x[i] *= scale;
++}
++
++__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
++        dst[i] = __uint_as_float((uint32_t) src[i] << 16);
++}
++
++__global__ void __launch_bounds__(kThreads) ple_combine_f32_kernel(float* __restrict__ ctx, const float* __restrict__ tok_f32,
++                                                                    const float* __restrict__ w, float proj_scale, float tok_scale,
++                                                                    float eps, int n_layers, int width) {
++    bk::pdl_wait();
++    bk::pdl_launch_dependents();
++    const int l = blockIdx.x, r = blockIdx.y;
++    const int64_t at = (int64_t) l * width, row = (int64_t) n_layers * width;
++    float* seg = ctx + (size_t) r * row + at;
++    const float* tok = tok_f32 + (size_t) r * row + at;
++    float ss = 0.f;
++    for (int i = threadIdx.x; i < width; i += kThreads) {
++        const float v = seg[i] * proj_scale;
++        ss += v * v;
++    }
++    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
++    for (int i = threadIdx.x; i < width; i += kThreads) {
++        const float c = seg[i] * proj_scale * inv * w[i];
++        const float t = tok[i] * tok_scale;
++        seg[i] = (c + t) * 0.70710678118654752f;
++    }
++}
++
+ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream) {
+     if (rows <= 0) return;
+     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
+@@ -452,6 +484,7 @@
+     int fd = -1;
+     uint64_t offset = 0;
+     int64_t vocab = 0;
++    size_t row_bytes = 0;
+     struct Stage {
+         uint16_t* rows = nullptr;
+         int32_t* ids = nullptr;
+@@ -507,7 +540,7 @@
+         s.fd = ple_disk.fd;
+         s.offset = ple_disk.offset;
+         s.vocab = ple_disk.vocab;
+-        s.row_bytes = (size_t) n_layers * (size_t) width * sizeof(uint16_t);
++        s.row_bytes = ple_disk.row_bytes ? ple_disk.row_bytes : (size_t) n_layers * (size_t) width * sizeof(uint16_t);
+         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+         cudaThreadExchangeStreamCaptureMode(&mode);
+         const bool ok = cudaHostAlloc(&s.rows, (size_t) rows * s.row_bytes, cudaHostAllocMapped) == cudaSuccess &&
+@@ -531,6 +564,42 @@
+     ple_disk.fd = fd;
+     ple_disk.offset = offset;
+     ple_disk.vocab = vocab;
++    ple_disk.row_bytes = 0;
++}
++
++void ple_set_disk_typed(int fd, uint64_t offset, int64_t vocab, size_t row_bytes) {
++    std::lock_guard<std::mutex> lock(ple_disk.mu);
++    ple_disk.fd = fd;
++    ple_disk.offset = offset;
++    ple_disk.vocab = vocab;
++    ple_disk.row_bytes = row_bytes;
++}
++
++void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream) {
++    const uint16_t* raw = static_cast<const uint16_t*>(table);
++    ple_from_disk(raw, tokens, rows, n_layers, width, stream);
++    table = raw;
++}
++
++void scale_f32(float* x, int64_t n, float scale, void* stream) {
++    if (n <= 0 || scale == 1.0f) return;
++    scale_f32_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, n, scale);
++    check("scale_f32");
++}
++
++void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream) {
++    if (n <= 0) return;
++    bf16_to_f32_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
++        static_cast<const uint16_t*>(src), dst, n);
++    check("bf16_to_f32");
++}
++
++void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
++                     float eps, int rows, int n_layers, int width, void* stream) {
++    if (rows <= 0) return;
++    bk::launch_pdl(ple_combine_f32_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
++                   ctx, tok_f32, w, proj_scale, tok_scale, eps, n_layers, width);
++    check("ple_combine_f32");
+ }
+ 
+ void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
+diff '--color=auto' -ruN a/src/models/gemma4/model.cpp b/src/models/gemma4/model.cpp
+--- a/src/models/gemma4/model.cpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/model.cpp	2026-12-30 00:15:48.412047155 +0000
+@@ -18,6 +18,7 @@
+ #include "basalt/core/mapped_table.hpp"
+ #include "basalt/core/start_refusal.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/nvfp4_planes.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
+@@ -120,11 +121,13 @@
+     }
+ }
+ 
+-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions) {
++uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions, bool iq) {
+     const uint64_t E = (uint64_t) g.n_embd;
+     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
+     const uint64_t ple = (uint64_t) g.n_layers * g.n_ple;   // a row's per-layer inputs (0 without them)
+-    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad + ple) * 4; };
++    const uint64_t maxk = std::max({E, qmax, (uint64_t) n_ff_pad});
++    const auto iq_extra = [&](uint64_t R) { return iq ? R * (maxk * 4 + (maxk / 32) * 36 + ple * 4) : 0; };
++    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad + ple) * 4 + iq_extra(R); };
+     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
+     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
+     size_t ws_p = 0, ws_t = 0;
+@@ -135,7 +138,7 @@
+     const bool windows = sessions > 1;
+     const uint64_t side = windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
+     return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
+-           PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
++           PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq);
+ }
+ 
+ Gemma4Model::Gemma4Model() = default;
+@@ -214,7 +217,7 @@
+         res.homes = res.beside_homes = need;
+     } else {
+         const uint64_t attach_b = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter_ != nullptr,
+-                                               std::max(req.sessions, 1));
++                                               std::max(req.sessions, 1), iq_);
+         res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
+         res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
+         res.modules = 128ull << 20;
+@@ -268,8 +271,74 @@
+     return static_cast<float*>(p);
+ }
+ 
++bool Gemma4Model::iq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
++                         std::string& err) {
++    const TensorRef* t = pack_.find(name + ".weight");
++    if (!t || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
++        err = name + ".weight" + (t ? " has unexpected shape for [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
++        return false;
++    }
++    const int type = t->type;
++    if (!basalt::kernels::native_mmvq_supported(type) && !basalt::kernels::iq_supported(type)) {
++        err = name + ".weight has unsupported i-quant type " + std::to_string(type);
++        return false;
++    }
++    const uint64_t want = (uint64_t) basalt::kernels::iq_row_bytes(type, K) * (uint64_t) rows;
++    if (t->bytes != want) {
++        err = name + ".weight has " + std::to_string(t->bytes) + " bytes, expected " + std::to_string(want);
++        return false;
++    }
++    void* p = device_buf(t->bytes);
++    if (!p) {
++        err = "out of device memory loading " + name;
++        return false;
++    }
++    core::LoadItem it;
++    it.file = file;
++    it.off = t->offset;
++    it.bytes = t->bytes;
++    it.dev = p;
++    it.device = device_;
++    reads.add(it);
++    m.w = static_cast<uint8_t*>(p);
++    m.scale = nullptr;
++    m.rows = rows;
++    m.K = K;
++    m.gguf_type = type;
++    weight_bytes_ += t->bytes;
++    return true;
++}
++
++bool Gemma4Model::iq_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
++                           uint16_t*& host, uint16_t*& dev, int& type, uint64_t& bytes, std::string& err) {
++    const TensorRef* t = pack_.find(name);
++    if (!t || !basalt::kernels::embed_type_supported(t->type)) {
++        err = name + (t ? " has unsupported embedding type " + std::to_string(t->type) : " is missing");
++        return false;
++    }
++    const uint64_t want = (uint64_t) basalt::kernels::iq_row_bytes(t->type, width) * (uint64_t) rows;
++    if (t->bytes != want) {
++        err = name + " has " + std::to_string(t->bytes) + " bytes, expected " + std::to_string(want);
++        return false;
++    }
++    core::LoadItem it;
++    it.file = file;
++    it.off = t->offset;
++    it.bytes = t->bytes;
++    core::MappedTable table;
++    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", what, [&](uint64_t b) { return device_buf(b); }, table, err))
++        return false;
++    host = static_cast<uint16_t*>(table.host);
++    dev = static_cast<uint16_t*>(table.dev);
++    type = t->type;
++    bytes = t->bytes;
++    reads.add(it);
++    return true;
++}
++
+ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                       std::string& err, bool per_row, bool nvfp4) {
++    if (iq_) return iq_mat(name, rows, K, reads, file, m, err);
+     namespace nvfp4p = basalt::kernels::nvfp4p;
+     const TensorRef* t = pack_.find(name + ".weight");
+     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
+@@ -322,44 +391,16 @@
+     return true;
+ }
+ 
+-namespace {
+-model::Result iq_report(const Pack& pack) {
+-    uint64_t ram = 0, disk = 0;
+-    int n = 0;
+-    std::vector<std::string> names = {"token_embd.weight", "output_norm.weight", "per_layer_token_embd.weight",
+-                                      "per_layer_model_proj.weight", "per_layer_proj_norm.weight"};
+-    static const char* const per_layer[] = {"attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm",
+-                                            "post_attention_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down", "post_ffw_norm",
+-                                            "inp_gate", "proj", "post_norm"};
+-    for (int l = 0; l < pack.geo.n_layers; ++l)
+-        for (const char* p : per_layer) names.push_back("blk." + std::to_string(l) + "." + p + ".weight");
+-    for (const std::string& name : names) {
+-        const TensorRef* t = pack.find(name);
+-        if (!t) continue;
+-        const int type = (int) t->type;
+-        if (type != kTypeF32 && type != kTypeBF16 && !basalt::kernels::iq_supported(type))
+-            return {model::Status::Error, "gemma4: no kernel reads " + name + " (type " + std::to_string(type) + ")"};
+-        (name == "per_layer_token_embd.weight" ? disk : ram) += t->bytes;
+-        ++n;
+-    }
+-    char msg[256];
+-    std::snprintf(msg, sizeof msg,
+-                  "gemma4: i-quant pack OK: %d tensors readable, %.2f GiB of weights for memory, %.2f GiB per-layer table. "
+-                  "Generation with i-quant weights is not implemented yet.",
+-                  n, ram / 1073741824.0, disk / 1073741824.0);
+-    return {model::Status::Error, msg};
+-}
+-}  // namespace
+-
+ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
+                                 std::vector<std::unique_ptr<model::ModelSession>>&) {
+     if (req.paths.empty()) return {model::Status::Error, "gemma4: no model path"};
+     std::string err;
+     const std::string& path = req.paths.front();
+     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
+-    {   // An i-quant pack (tools/convert/gemma4_iq_repack.py): check that every tensor has a reader, report, stop.
++    {   // An i-quant pack (tools/convert/gemma4_iq_repack.py): raw GGUF weights, tied head.
+         const TensorRef* e = pack_.find("token_embd.weight");
+-        if (e && e->type != kTypeBF16) return iq_report(pack_);
++        const TensorRef* q0 = pack_.find("blk.0.attn_q.weight");
++        iq_ = (e && e->type != kTypeBF16) || (q0 && q0->type != kTypeF8 && q0->type != kTypeNvfp4Planes);
+     }
+     flags_ = req;
+     cudaGetDevice(&device_);
+@@ -385,14 +426,34 @@
+ 
+     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
+     // e.g. under WSL2's ~1 GiB pinned budget); the per-layer embeddings' token table likewise
+-    if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) return fail(err);
++    if (iq_) {
++        if (!iq_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, embd_type_, embd_bytes_, err))
++            return fail(err);
++    } else if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) {
++        return fail(err);
++    }
+     if (g.n_ple > 0) {
+         const int64_t W = (int64_t) g.n_layers * g.n_ple;
+         const char* disk = std::getenv("BASALT_GEMMA4_PLE_DISK");
+         if (disk && std::string(disk) == "1") {
+             const TensorRef* t = pack_.find("per_layer_token_embd.weight");
+-            if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16");
+-            ple_set_disk(fd_, t->offset, V);
++            if (iq_) {
++                if (!t || !basalt::kernels::embed_type_supported(t->type))
++                    return fail("per_layer_token_embd.weight has unsupported type");
++                const size_t rb = basalt::kernels::iq_row_bytes(t->type, W);
++                if (t->bytes != (uint64_t) rb * (uint64_t) V)
++                    return fail("per_layer_token_embd.weight has unexpected size");
++                ple_type_ = t->type;
++                ple_bytes_ = t->bytes;
++                ple_set_disk_typed(fd_, t->offset, V, rb);
++            } else {
++                if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16");
++                ple_set_disk(fd_, t->offset, V);
++            }
++        } else if (iq_) {
++            if (!iq_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_,
++                          ple_type_, ple_bytes_, err))
++                return fail(err);
+         } else if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err)) {
+             return fail(err);
+         }
+@@ -400,7 +461,15 @@
+             !(ple_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err)))
+             return fail(err);
+     }
+-    if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
++    if (iq_) {
++        head_.w = reinterpret_cast<const uint8_t*>(embd_dev_);
++        head_.scale = nullptr;
++        head_.rows = V;
++        head_.K = E;
++        head_.gguf_type = embd_type_;
++    } else if (!mat("output", V, E, reads, file, head_, err, true)) {
++        return fail(err);
++    }
+     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
+     mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
+     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
+@@ -564,7 +633,7 @@
+     // a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what that leaves), and
+     // with --kv-pool full|N the floor held beside it; the slots past the first are made in attach while the card has room
+     pool_spare_ = spare;
+-    const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess) + spare + kSessionOwn +
++    const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess, iq_) + spare + kSessionOwn +
+                               (session_bytes(g, want, kv_) - kSessionFixed);
+     // --kv-pool full|N: the floor's pages (past the first conversation's, which `one_conv` counts) come before the expert
+     // tier, which keeps its least placement beside them; a floor past what the card has left for it is refused with the
+@@ -599,12 +668,13 @@
+                       (double) tier_->ram_bytes() / (double) kGiB);
+     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
+                       "%lld x %llu sessions, %s KV",
+-                      (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
+-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
++                      (double) weight_bytes_ / (double) kGiB, iq_ ? "i-quant" : mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
++                      (double) embedding_bytes() / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
+                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+     if (g.n_ple > 0)
+         basalt::log::info("basalt gemma4", "per-layer embeddings: %d values a layer, token table %.2f GiB in %s", g.n_ple,
+-                          (double) V * g.n_layers * g.n_ple * 2 / (double) kGiB, ple_host_ ? "RAM" : "VRAM");
++                          (double) (ple_bytes_ ? ple_bytes_ : (uint64_t) V * g.n_layers * g.n_ple * 2) / (double) kGiB,
++                          ple_dev_ ? (ple_host_ ? "RAM" : "VRAM") : "disk");
+     return {};
+ }
+ 
+@@ -815,12 +885,15 @@
+     }
+     const int64_t n_ff_pad = (int64_t) down0->shape[0];
+     const bool mlp_nvfp4 = down0->type == kTypeNvfp4Planes;
++    const TensorRef* emb0 = pack.find("token_embd.weight");
++    const TensorRef* q0 = pack.find("blk.0.attn_q.weight");
++    const bool iq = (emb0 && emb0->type != kTypeBF16) || (q0 && q0->type != kTypeF8 && q0->type != kTypeNvfp4Planes);
+     bool mxfp8 = false;
+     for (const ExpertLayer& el : pack.experts) mxfp8 = mxfp8 || el.gu_type == kTypeMxfp8;
+     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
+     c.reserve = (uint64_t) reserve.mib * kMiB;
+     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+-    const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess);
++    const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess, iq);
+     const uint64_t conv = kSessionOwn + (session_bytes(g, want, kv) - kSessionFixed);
+     uint64_t need = shared + c.reserve + conv;
+     c.workspace = shared;
+@@ -828,7 +901,7 @@
+     c.kv_per_token = full_position_bytes(g, kv);
+     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
+-    const uint64_t attach_b = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess);
++    const uint64_t attach_b = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess, iq);
+     uint64_t extra = 0;
+     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+diff '--color=auto' -ruN a/src/models/gemma4/model.hpp b/src/models/gemma4/model.hpp
+--- a/src/models/gemma4/model.hpp	2026-12-30 00:14:01.925079732 +0000
++++ b/src/models/gemma4/model.hpp	2026-12-30 00:15:48.411047155 +0000
+@@ -31,8 +31,17 @@
+     const float* scale = nullptr;
+     int64_t rows = 0, K = 0;
+     basalt::kernels::wgemm::Format fmt = basalt::kernels::wgemm::Format::F8;
++    int gguf_type = -1;   ///< >= 0: raw GGUF/i-quant tensor read via native_mmvq / iq_mmvq
+ };
+ 
++// Pure-CUDA i-quant glue helpers defined in src/models/gemma4/kernels/glue.cu.
++void ple_set_disk_typed(int fd, uint64_t offset, int64_t vocab, size_t row_bytes);
++void ple_disk_stage(const void*& table, const int32_t*& tokens, int rows, int n_layers, int width, void* stream);
++void scale_f32(float* x, int64_t n, float scale, void* stream);
++void bf16_to_f32(const void* src, float* dst, int64_t n, void* stream);
++void ple_combine_f32(float* ctx, const float* tok_f32, const float* w, float proj_scale, float tok_scale,
++                     float eps, int rows, int n_layers, int width, void* stream);
++
+ struct LayerWeights {
+     LayerShape sh;
+     RopeTab rope;                         ///< the layer kind's rotary tables
+@@ -107,6 +116,9 @@
+     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
+     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
+     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
++    bool iq() const { return iq_; }                           ///< raw GGUF/i-quant weights (no FP8 scales)
++    int embedding_type() const { return embd_type_; }
++    int ple_type() const { return ple_type_; }
+     KvType kv_type() const { return kv_; }
+     int device() const { return device_; }
+     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
+@@ -134,9 +146,9 @@
+     /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
+     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
+     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
+-    uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
++    uint64_t embedding_bytes() const { return embd_bytes_ ? embd_bytes_ : (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }
+     bool embedding_in_ram() const { return embd_host_ != nullptr; }
+-    uint64_t ple_bytes() const { return ple_dev_ ? (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2 : 0; }   ///< the per-layer token table
++    uint64_t ple_bytes() const { return ple_dev_ ? (ple_bytes_ ? ple_bytes_ : (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_ple * 2) : 0; }
+     bool ple_in_ram() const { return ple_host_ != nullptr; }
+     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
+     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
+@@ -184,6 +196,9 @@
+              bool per_row = false, bool nvfp4 = false);
+     void* device_buf(uint64_t bytes);
+     /// A BF16 table [rows][width] in mapped host memory (VRAM when pinning fails), its read queued; `host`, `dev` as MappedTable's.
++    bool iq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
++    bool iq_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
++                  uint16_t*& host, uint16_t*& dev, int& type, uint64_t& bytes, std::string& err);
+     bool bf16_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
+                     uint16_t*& host, uint16_t*& dev, std::string& err);
+ 
+@@ -204,6 +219,11 @@
+     RopeTab rope_swa_, rope_full_;
+     int64_t n_ff_pad_ = 0;
+     bool mlp_nvfp4_ = false;
++    bool iq_ = false;
++    int embd_type_ = 30;
++    int ple_type_ = 30;
++    uint64_t embd_bytes_ = 0;
++    uint64_t ple_bytes_ = 0;
+     uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
+     std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
+     KvType kv_ = KvType::F16;
+@@ -224,11 +244,11 @@
+ /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
+ constexpr uint64_t kSessionGraphs = 48ull << 20;
+ /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
+-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions);
++uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions, bool iq = false);
+ /// The device bytes the start's attach allocates for `sessions` slots beside the pool, one allocation each as they are made:
+ /// the forward's scratch and the prompt path's buffers the first session makes, and every session's own buffers (the
+ /// drafter's chain with `drafter`, the picks, the logprobs' rows). The attach-time KV check's input in --gpu-plan.
+-uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions);
++uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions, bool iq = false);
+ /// With the KV pool: a session's fixed region of it (its logits, the drafter's taps), mapped while it holds a conversation.
+ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
+ /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone, the one the start holds and
+diff '--color=auto' -ruN a/src/models/gemma4/prompt.cpp b/src/models/gemma4/prompt.cpp
+--- a/src/models/gemma4/prompt.cpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/prompt.cpp	2026-12-30 00:15:48.413047154 +0000
+@@ -6,6 +6,7 @@
+ #include "basalt/kernels/dense_ops.hpp"
+ #include "basalt/kernels/expert_plan.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/router.hpp"
+ #include "basalt/kernels/row_norm.hpp"
+ #include "basalt/prefill/fp4_dense.hpp"
+@@ -42,7 +43,7 @@
+     }
+ };
+ 
+-void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
++void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq) {
+     const size_t C = kChunk, E = (size_t) g.n_embd;
+     size_t qmax = 0, kmax = 0;
+     for (int l = 0; l < g.n_layers; ++l) {
+@@ -55,7 +56,12 @@
+     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
+     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
+     ple_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
+-    act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
++    const size_t maxk = std::max({E, qmax, (size_t) F});
++    act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) maxk));
++    if (iq) {
++        iq_q_ = c.take<uint8_t>(C * (maxk / 32) * 36);
++        iq_ple_tmp_ = g.n_ple > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_ple) : nullptr;
++    }
+     // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
+     // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+@@ -85,10 +91,10 @@
+     h16_ = c.take<uint16_t>(P * Fk), mx_blk_ = c.take<int32_t>(NE + 1);
+ }
+ 
+-uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
++uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq) {
+     PromptPath p;
+     Carve c;
+-    p.layout(c, g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
++    p.layout(c, g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq);
+     return c.at;
+ }
+ 
+@@ -148,7 +154,7 @@
+     if (base_) return true;
+     const Gemma4Model& m = *m_;
+     Carve c;
+-    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
++    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts(), m.iq());
+     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+         cudaGetLastError();
+         base_ = nullptr;
+@@ -156,7 +162,7 @@
+         return false;
+     }
+     c = Carve{static_cast<uint8_t*>(base_)};
+-    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
++    layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts(), m.iq());
+     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+     return true;
+ }
+@@ -274,7 +280,13 @@
+ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+     const Geometry& g = m_->geo();
+     stage(tokens, rows, pos0, st);
+-    embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
++    if (m_->iq()) {
++        const int et = m_->embedding_type();
++        bk::iq_embed_rows(et, m_->embedding(), bk::iq_row_bytes(et, g.n_embd), io_, rows, g.n_embd, x_, st);
++        scale_f32(x_, (int64_t) rows * g.n_embd, g.embed_scale, st);
++    } else {
++        embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
++    }
+     if (g.n_ple > 0) ple_inputs(rows, st);
+     layers(rows, pos0, false, caches, st, paced);
+ }
+@@ -291,6 +303,19 @@
+ void PromptPath::ple_inputs(int rows, cudaStream_t st) {
+     const Geometry& g = m_->geo();
+     const Mat& m = m_->ple_model_proj();
++    if (m_->iq()) {
++        bk::quantize_q8_1_rows(x_, rows, g.n_embd, iq_q_, st);
++        bk::native_mmvq(m.gguf_type, m.w, iq_q_, ple_, g.n_embd, (int) m.rows, rows, st);
++        const void* tab = m_->ple_table();
++        const int32_t* tok = io_;
++        if (!tab) ple_disk_stage(tab, tok, rows, g.n_layers, g.n_ple, st);
++        const int pt = m_->ple_type();
++        const int64_t tw = (int64_t) g.n_layers * g.n_ple;
++        bk::iq_embed_rows(pt, tab, bk::iq_row_bytes(pt, tw), tok, rows, tw, iq_ple_tmp_, st);
++        ple_combine_f32(ple_, iq_ple_tmp_, m_->ple_proj_norm(), 1.f / std::sqrt((float) g.n_embd), g.ple_scale, g.rms_eps, rows,
++                        g.n_layers, g.n_ple, st);
++        return;
++    }
+     fp8::quantize(x_, rows, g.n_embd, g.n_embd, act_, st);
+     fp8::gemm(m.w, m.rows, g.n_embd, m.scale, act_, rows, ple_, m.rows, fp8::Epilogue::Store, st);
+     ple_combine(ple_, m_->ple_table(), io_, m_->ple_proj_norm(), 1.f / std::sqrt((float) g.n_embd), g.ple_scale, g.rms_eps, rows,
+@@ -304,6 +329,14 @@
+     const Geometry& g = m.geo();
+     const LayerWeights& w = m.layer(l);
+     const int E = g.n_embd, n = g.n_ple;
++    if (m.iq()) {
++        bk::quantize_q8_1_rows(x_, rows, E, iq_q_, st);
++        bk::native_mmvq(w.ple_gate.gguf_type, w.ple_gate.w, iq_q_, g_, E, n, rows, st);
++        ple_gate_mul(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, st);
++        bk::quantize_q8_1_rows(g_, rows, n, iq_q_, st);
++        bk::native_mmvq(w.ple_proj.gguf_type, w.ple_proj.w, iq_q_, mlp_, n, E, rows, st);
++        return;
++    }
+     fp8::quantize(x_, rows, E, E, act_, st);
+     fp8::gemm(w.ple_gate.w, n, E, w.ple_gate.scale, act_, rows, g_, n, fp8::Epilogue::Store, st);
+     ple_gate_mul(g_, n, ple_ + (size_t) l * n, (int64_t) g.n_layers * n, n, rows, st);
+@@ -333,10 +366,18 @@
+         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+         const bool own = g.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
+         // attention
+-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+-        const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+-                                     {w.v.w, w.v.rows, w.v.scale, v_, kd}};
+-        fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
++        if (m.iq()) {
++            bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
++            bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
++            bk::native_mmvq(w.q.gguf_type, w.q.w, iq_q_, q_, E, (int) qd, rows, st);
++            if (own) bk::native_mmvq(w.k.gguf_type, w.k.w, iq_q_, k_, E, (int) kd, rows, st);
++            if (own && !s.one) bk::native_mmvq(w.v.gguf_type, w.v.w, iq_q_, v_, E, (int) kd, rows, st);
++        } else {
++            fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
++            const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
++                                         {w.v.w, w.v.rows, w.v.scale, v_, kd}};
++            fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
++        }
+         Prep p;
+         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
+         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
+@@ -358,8 +399,13 @@
+         }
+         a.out = q_;   // the projections are spent
+         attn_prompt(a, rows, st);
+-        fp8::quantize(q_, rows, qd, qd, act_, st);
+-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
++        if (m.iq()) {
++            bk::quantize_q8_1_rows(q_, rows, qd, iq_q_, st);
++            bk::native_mmvq(w.o.gguf_type, w.o.w, iq_q_, tmp_, (int) qd, E, rows, st);
++        } else {
++            fp8::quantize(q_, rows, qd, qd, act_, st);
++            fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
++        }
+         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
+         FfnEnd fe;
+         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
+@@ -413,7 +459,15 @@
+             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+         }
+         // the dense MLP runs concurrently on st while routed MoE executes on moe_
+-        if (m.mlp_nvfp4()) {
++        if (m.iq()) {
++            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
++            bk::quantize_q8_1_rows(xn_, rows, E, iq_q_, st);
++            bk::native_mmvq(w.gate.gguf_type, w.gate.w, iq_q_, g_, E, (int) F, rows, st);
++            bk::native_mmvq(w.up.gguf_type, w.up.w, iq_q_, u_, E, (int) F, rows, st);
++            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
++            bk::quantize_q8_1_rows(g_, rows, F, iq_q_, st);
++            bk::native_mmvq(w.down.gguf_type, w.down.w, iq_q_, mlp_, (int) F, E, rows, st);
++        } else if (m.mlp_nvfp4()) {
+             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
+             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
+             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);
+diff '--color=auto' -ruN a/src/models/gemma4/prompt.hpp b/src/models/gemma4/prompt.hpp
+--- a/src/models/gemma4/prompt.hpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/prompt.hpp	2026-12-30 00:15:48.412047155 +0000
+@@ -40,7 +40,7 @@
+     void end();
+     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
+     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
+-    static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
++    static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq = false);
+     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through the layers up to the last that keeps its own
+     /// caches (Geometry::kv_layers), their keys and values written to `caches` ([layer]); no head. Queued on `st`; `tokens`
+     /// are host memory, staged before the call returns. `paced`: decode windows run beside it (PrefillRequest::beside): its
+@@ -61,7 +61,7 @@
+     void ple_inputs(int rows, cudaStream_t st);
+     void ple_layer(int l, int rows, cudaStream_t st);
+     struct Carve;
+-    void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
++    void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool iq = false);
+     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
+     void issue(int l);
+ 
+@@ -75,6 +75,8 @@
+     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
+     float* ple_ = nullptr;                                                    // [C][n_layers * n_ple]: each layer's per-layer input
+     void* act_ = nullptr;                                                     // FP8 activations
++    void* iq_q_ = nullptr;                                                    // i-quant q8_1 activations
++    float* iq_ple_tmp_ = nullptr;                                             // i-quant PLE dequant scratch
+     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
+     float* gsm_ = nullptr;                                                    // and their token scales [C]
+     float *rlog_ = nullptr, *rw_ = nullptr;
+diff '--color=auto' -ruN a/src/models/gemma4/session.cpp b/src/models/gemma4/session.cpp
+--- a/src/models/gemma4/session.cpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/session.cpp	2026-12-30 00:15:48.412047155 +0000
+@@ -15,7 +15,7 @@
+ // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
+ // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits.
+ template <class A>
+-void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t R, bool blog, A&& a) {
++void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, bool iq, int64_t R, bool blog, A&& a) {
+     const int64_t E = g.n_embd;
+     int64_t qmax = 0, kmax = 0;
+     for (int l = 0; l < g.n_layers; ++l) {
+@@ -28,7 +28,13 @@
+     s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
+     s.g_alloc(f, R, F);
+     s.ple = g.n_ple > 0 ? f(R * g.n_layers * g.n_ple) : nullptr;   // the per-layer embeddings' inputs of every layer
+-    s.act = a(wg::act_bytes(std::max({E, qmax, F})));
++    const int64_t maxk = std::max({E, qmax, F});
++    s.act = a(wg::act_bytes(maxk));
++    if (iq) {
++        s.iq_x = f(R * maxk);
++        s.iq_q = a((size_t) R * (size_t) (maxk / 32) * 36);
++        s.iq_ple_tmp = g.n_ple > 0 ? f(R * g.n_layers * g.n_ple) : nullptr;
++    }
+     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
+     s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
+     s.io = (int32_t*) a(2 * R * 4);
+@@ -76,7 +82,7 @@
+ 
+ }  // namespace
+ 
+-uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions) {
++uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool drafter, int sessions, bool iq) {
+     const Geometry& g = pack.geo;
+     uint64_t sum = 0;
+     alignas(16) static uint8_t mark[16];
+@@ -86,10 +92,10 @@
+     };
+     {
+         Shared s;
+-        lay_shared(s, g, n_ff_pad, mlp_nvfp4, window_rows(sessions, true), sessions > 1, count);
+-        if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, kRows, false, count);   // the side scratch
++        lay_shared(s, g, n_ff_pad, mlp_nvfp4, iq, window_rows(sessions, true), sessions > 1, count);
++        if (sessions > 1) lay_shared(s, g, n_ff_pad, mlp_nvfp4, iq, kRows, false, count);   // the side scratch
+     }
+-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8));
++    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, iq));
+     DraftWidths d;
+     if (drafter) {
+         const DrafterGeometry& dg = g.drafter;
+@@ -121,7 +127,7 @@
+         bufs.push_back(p);
+         return p;
+     };
+-    lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), R, main && m.sessions() > 1, a);
++    lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.iq(), R, main && m.sessions() > 1, a);
+     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+     if (!ok) {
+         cudaGetLastError();
+diff '--color=auto' -ruN a/src/models/gemma4/session_forward.cpp b/src/models/gemma4/session_forward.cpp
+--- a/src/models/gemma4/session_forward.cpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/session_forward.cpp	2026-12-30 00:15:48.412047155 +0000
+@@ -4,6 +4,7 @@
+ 
+ #include "basalt/core/capture_or_direct.hpp"
+ #include "basalt/core/device_take.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
+ 
+ #include <cmath>
+ 
+@@ -111,6 +112,10 @@
+ }
+ 
+ void Session::product(const Mat& m, float* y, int64_t ld_y, int rows) {
++    if (m.gguf_type >= 0) {
++        bk::native_mmvq(m.gguf_type, m.w, x_->iq_q, y, (int) m.K, (int) m.rows, rows, stream_);
++        return;
++    }
+     wg::Call c;
+     c.fmt = m.fmt;
+     c.K = m.K;
+@@ -128,15 +133,28 @@
+     const int32_t* tok = x.io;
+     const int32_t* pos = x.io + x.R;
+     bk::PdlScope pdl(true, true);
+-    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
++    const bool iq = m_.iq();
++    if (iq) {
++        const int et = m_.embedding_type();
++        bk::iq_embed_rows(et, m_.embedding(), bk::iq_row_bytes(et, E), tok, rows, E, x.x, stream_);
++        scale_f32(x.x, (int64_t) rows * E, g_.embed_scale, stream_);
++    } else {
++        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
++    }
+     if (g_.n_ple > 0) ple_inputs(rows);
+-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+-    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
++    if (iq) bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.iq_x, stream_);
++    else wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
++    for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act (or x.iq_x for i-quant)
+         const LayerWeights& w = m_.layer(l);
+         const LayerShape& s = w.sh;
+         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+         const bool own = g_.owns_kv(l);   // else its keys and values are in an earlier layer's caches: it takes none of its own
+-        {
++        if (iq) {
++            bk::quantize_q8_1_rows(x.iq_x, rows, E, x.iq_q, stream_);
++            product(w.q, x.q, qd, rows);
++            if (own) product(w.k, x.k, kd, rows);
++            if (own && !s.one) product(w.v, x.v, kd, rows);
++        } else {
+             wg::Call c;
+             c.fmt = wg::Format::F8;
+             c.K = E;
+@@ -169,6 +187,10 @@
+         a.scratch = x.attn_scr;
+         a.act = x.act;
+         attn_rows(a, qd, rows);
++        if (iq) {
++            bf16_to_f32(x.act, x.iq_x, (int64_t) rows * qd, stream_);
++            bk::quantize_q8_1_rows(x.iq_x, rows, qd, x.iq_q, stream_);
++        }
+         product(w.o, x.tmp, E, rows);
+         // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
+         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+@@ -194,8 +216,15 @@
+             cudaEventRecord(join_ev_, moe_stream_);
+             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+         }
+-        wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+-        {
++        if (iq) {
++            bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.iq_x, stream_);
++            bk::quantize_q8_1_rows(x.iq_x, rows, E, x.iq_q, stream_);
++            product(w.gate, x.g, F, rows);
++            product(w.up, x.u, F, rows);
++            gelu_mul(x.g, x.u, rows, g_.n_ff, F, F, x.iq_x, stream_);
++            bk::quantize_q8_1_rows(x.iq_x, rows, F, x.iq_q, stream_);
++        } else {
++            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+             wg::Call c;
+             c.fmt = w.gate.fmt;
+             c.K = E;
+@@ -203,8 +232,8 @@
+             c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
+             c.n = 2;
+             wg::gemm(c, x.act, rows, x.ws, stream_);
++            gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
+         }
+-        gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
+         product(w.down, x.mlp, E, rows);
+         if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
+         if (g_.n_ple > 0) {   // the per-layer input comes between the feed-forward's residual and the layer scalar
+@@ -213,7 +242,9 @@
+             fe = ple_layer(l, rows);
+         }
+         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
++            fe.next_w = m_.layer(l + 1).attn_norm;
++            if (iq) fe.xn = x.iq_x;
++            else fe.act = x.act;
+         } else {
+             fe.next_w = m_.output_norm(), fe.xn = x.xn;
+         }
+@@ -221,8 +252,11 @@
+     }
+     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+     if (head <= 0) return;
+-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+-    {
++    if (iq) {
++        bk::quantize_q8_1_rows(x.xn + (size_t) (rows - head) * E, head, E, x.iq_q, stream_);
++        product(m_.head(), logits, (int64_t) g_.n_vocab, head);
++    } else {
++        wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+         const Mat& hm = m_.head();
+         wg::Call c;
+         c.fmt = wg::Format::F8;
+@@ -241,6 +275,19 @@
+     Shared& x = *x_;
+     const int E = g_.n_embd;
+     const Mat& m = m_.ple_model_proj();
++    if (m_.iq()) {
++        bk::quantize_q8_1_rows(x.x, rows, E, x.iq_q, stream_);
++        product(m, x.ple, m.rows, rows);
++        const void* tab = m_.ple_table();
++        const int32_t* tok = x.io;
++        if (!tab) ple_disk_stage(tab, tok, rows, g_.n_layers, g_.n_ple, stream_);
++        const int pt = m_.ple_type();
++        const int64_t tw = (int64_t) g_.n_layers * g_.n_ple;
++        bk::iq_embed_rows(pt, tab, bk::iq_row_bytes(pt, tw), tok, rows, tw, x.iq_ple_tmp, stream_);
++        ple_combine_f32(x.ple, x.iq_ple_tmp, m_.ple_proj_norm(), 1.f / std::sqrt((float) E), g_.ple_scale, g_.rms_eps, rows,
++                        g_.n_layers, g_.n_ple, stream_);
++        return;
++    }
+     wg::pack(x.x, E, E, rows, x.act, stream_);
+     wg::Call c;
+     c.fmt = wg::Format::F8;
+@@ -258,10 +305,12 @@
+     Shared& x = *x_;
+     const LayerWeights& w = m_.layer(l);
+     const int E = g_.n_embd, n = g_.n_ple;
+-    wg::pack(x.x, E, E, rows, x.act, stream_);
++    if (m_.iq()) bk::quantize_q8_1_rows(x.x, rows, E, x.iq_q, stream_);
++    else wg::pack(x.x, E, E, rows, x.act, stream_);
+     product(w.ple_gate, x.g, n, rows);
+     ple_gate_mul(x.g, n, x.ple + (size_t) l * n, (int64_t) g_.n_layers * n, n, rows, stream_);
+-    wg::pack(x.g, n, n, rows, x.act, stream_);
++    if (m_.iq()) bk::quantize_q8_1_rows(x.g, rows, n, x.iq_q, stream_);
++    else wg::pack(x.g, n, n, rows, x.act, stream_);
+     product(w.ple_proj, x.tmp, E, rows);
+     FfnEnd fe;
+     fe.x = x.x, fe.mlp = x.tmp, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
+diff '--color=auto' -ruN a/src/models/gemma4/session_internal.hpp b/src/models/gemma4/session_internal.hpp
+--- a/src/models/gemma4/session_internal.hpp	2026-12-30 00:14:01.924079732 +0000
++++ b/src/models/gemma4/session_internal.hpp	2026-12-30 00:15:48.412047155 +0000
+@@ -71,6 +71,9 @@
+     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
+     float* ple = nullptr;                                                               // [R][n_layers * n_ple]: each layer's per-layer input
+     void* act = nullptr;                                                                // wgemm activations
++    float* iq_x = nullptr;                                                              // i-quant fp32 activation scratch [R][max_K]
++    void* iq_q = nullptr;                                                               // i-quant q8_1 activation scratch
++    float* iq_ple_tmp = nullptr;                                                        // i-quant PLE dequant scratch [R][n_layers * n_ple]
+     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
+     float *rlog = nullptr, *rw = nullptr;
+     int32_t* ids = nullptr;

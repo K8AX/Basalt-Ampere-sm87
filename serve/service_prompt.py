@@ -211,6 +211,12 @@ class ServicePrompt:
         state = getattr(self.vision, "video_state", lambda: None)()
         return bool(state) and state.startswith("on")
 
+    def audio_on(self) -> bool:
+        if self.vision is None:
+            return False
+        state = getattr(self.vision, "audio_state", lambda: None)()
+        return bool(state) and state.startswith("on")
+
     def _check_videos(self, items) -> None:
         """Refuse, before anything is read, a request whose videos cannot reach the prompt; the sampling a part asks
         for must be in range."""
@@ -305,6 +311,7 @@ class ServicePrompt:
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, retry=True):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
+        audios = [item for item in media if item["type"] == "audio"]
         if images:
             self._check_images(messages, images)
         if videos:
@@ -313,10 +320,18 @@ class ServicePrompt:
                 with self.fifo:
                     self.ensure_loaded()
             self._video_state_check()
+        if audios:
+            if self.vision is None:
+                _refuse_images("this server was started without --vision, so it cannot read audio")
+            if getattr(self.vision, "in_engine", False):
+                with self.fifo:
+                    self.ensure_loaded()
+            if not self.audio_on():
+                _refuse_images("this model pack carries no audio/mmproj encoder")
         results, spliced = [], None
         if media:
             try:
-                results, ms = self._encode_media(media, images, videos, image_access)
+                results, ms = self._encode_media(media, images, videos or audios, image_access)
             except ValueError as e:                     # a refused image or video: the client gets the 400
                 kept = self._without_unreadable(messages, image_access) if retry and images else None
                 if kept is None:
@@ -331,7 +346,30 @@ class ServicePrompt:
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+        if audios:
+            audio_counts = [r.rows for r in results if hasattr(r, "chunks")]
+            ids = self._expand_audio(ids, audio_counts)
         return ids
+
+    def _expand_audio(self, ids: list[int], counts: list[int]) -> list[int]:
+        """Each audio pad expanded to one per encoded audio row."""
+        pad = self.tok.encode("<|audio|>", parse_special=True)[0]
+        start = self.tok.encode("<|audio>", parse_special=True)[0]
+        literal = self.tok.encode("<|audio|>", parse_special=False)
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start:
+                if k == len(counts):
+                    _refuse_images("the prompt and its audio do not match")
+                out.extend([pad] * counts[k])
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if k != len(counts):
+            _refuse_images("the prompt and its audio do not match")
+        return out
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
@@ -530,6 +568,8 @@ class ServicePrompt:
         for item in media:
             if item["type"] == "image":
                 datas.append(next(read))
+            elif item["type"] == "audio":
+                datas.append(item["data"])
             else:
                 data = self.vision.read_video(item["source"], image_access)
                 video_bytes += len(data)
@@ -551,6 +591,7 @@ class ServicePrompt:
                     self.embeddings.path, results = self.vision.encode(datas)
                 else:
                     jobs = [(item["type"], data, None if item["type"] == "image" else
+                             {"format": item.get("format", "wav")} if item["type"] == "audio" else
                              {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
                             for item, data in zip(media, datas)]
                     self.embeddings.path, results = self.vision.encode_media(jobs)

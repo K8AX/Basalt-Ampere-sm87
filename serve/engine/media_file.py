@@ -43,6 +43,18 @@ def video_rows(line: str) -> VideoRows:
     return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
 
 
+class AudioRows(NamedTuple):
+    """An encoded audio clip: `chunks` records totalling `rows` rows."""
+    chunks: int
+    rows: int
+
+
+def audio_rows(line: str) -> AudioRows:
+    """An audio reply's `OK <chunks> <total_rows> <ms>` as AudioRows."""
+    w = line.split()
+    return AudioRows(int(w[1]), int(w[2]))
+
+
 class Media(NamedTuple):
     """A picture or video of a request: its key in the server's cache, its name for the engine (the digest of its rows as
     they were first encoded), its rows (an image's token count or a video's VideoRows) and their verified bytes, None
@@ -99,7 +111,9 @@ class MediaFile(os.PathLike):
         try:
             with open(path, "wb") as f:
                 for m in media:
-                    parts, rows = (m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows) else (1, m.rows)
+                    parts, rows = ((m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows)
+                                   else (m.rows.chunks, m.rows.rows) if isinstance(m.rows, AudioRows)
+                                   else (1, m.rows))
                     f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if m.blob is None else 0, 0, int(m.name[:16], 16)))
                     if m.blob is not None:
                         f.write(m.blob)

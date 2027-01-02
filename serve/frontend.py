@@ -110,6 +110,7 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
+AUDIO_PARTS = ("input_audio", "audio_url", "audio")
 VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
@@ -169,7 +170,7 @@ def preserve_kwargs(value) -> dict:
 
 
 def _has_image(content) -> bool:
-    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS + VIDEO_PARTS
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS + VIDEO_PARTS + AUDIO_PARTS
                                              for p in content)
 
 
@@ -209,6 +210,30 @@ def _video_source(part: dict) -> str:
     return url if isinstance(url, str) else ""
 
 
+def _audio_item(part: dict) -> dict:
+    """Parse an OpenAI input_audio / audio / audio_url content part into raw bytes + format."""
+    import base64
+    ia = part.get("input_audio") or part.get("audio_url") or part.get("audio")
+    if isinstance(ia, dict):
+        b64 = ia.get("data") or ia.get("url") or ""
+        fmt = (ia.get("format") or "wav").lower()
+    elif isinstance(ia, str):
+        b64, fmt = ia, (part.get("format") or "wav").lower()
+    else:
+        raise ValueError("input_audio must carry base64 data")
+    if b64.startswith("data:") and "," in b64:
+        header, b64 = b64.split(",", 1)
+        if "mpeg" in header or "mp3" in header:
+            fmt = "mp3"
+        elif "ogg" in header:
+            fmt = "ogg"
+        elif "flac" in header:
+            fmt = "flac"
+        elif "wav" in header:
+            fmt = "wav"
+    return {"type": "audio", "data": base64.b64decode(b64), "format": fmt}
+
+
 def _video_item(part: dict) -> dict:
     """The template's video item: its source and the sampling the part asks for (on the part or in video_url)."""
     item = {"type": "video", "source": _video_source(part)}
@@ -240,6 +265,8 @@ def _parts_of(content):
             items.append({"type": "image", "source": _image_source(part)})
         elif part.get("type") in VIDEO_PARTS:
             items.append(_video_item(part))
+        elif part.get("type") in AUDIO_PARTS:
+            items.append(_audio_item(part))
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             text = part.get("text")
             if text is not None and not isinstance(text, str):
@@ -257,7 +284,7 @@ def images_of(messages: list[dict]) -> list[str]:
 def media_of(messages) -> list[dict]:
     """The image and video items of the conversation in prompt order, each with the role of its message."""
     return [dict(item, role=m.get("role")) for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") in ("image", "video")]
+            for item in m["content"] if item.get("type") in ("image", "video", "audio")]
 
 
 # Literal think and vision tags in message text must stay plain text, but the tokenizer would turn them into
@@ -869,7 +896,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
+            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind in AUDIO_PARTS or kind == "document":
                 parts.append(block)
             elif kind == "thinking":
                 thought = block.get("thinking")

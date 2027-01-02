@@ -418,6 +418,8 @@ class Gemma4Parser:
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
         self.buf += delta
+        if __import__("os").getenv("RAW_LOG"):
+            open("/tmp/gemma_raw.log", "a").write(repr(delta) + "\n")
         out: list[Event] = []
         while True:
             if self.state == "between":
@@ -483,7 +485,7 @@ class _Renderer:
             out.append(m)
         wrapped = [{"type": "function", "function": t} for t in tools] if tools else tools
         text = self.inner.render(out, tools=wrapped, add_generation_prompt=add_generation_prompt, **kwargs)
-        return text.replace(IMAGE_PAD, IMAGE + IMAGE_PAD + IMAGE_END)
+        return text.replace(IMAGE_PAD, IMAGE + IMAGE_PAD + IMAGE_END).replace("<|audio|>", "<|audio><|audio|><audio|>")
 
 
 class Gemma4(Dialect):
@@ -522,7 +524,7 @@ class Gemma4(Dialect):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
-        if thinking and isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object"):
+        if thinking:    # any fresh turn may answer without opening a thought
             # In a fresh turn the model may open a thought channel or answer directly. After a tool result the
             # template has already written HEAD, so even a JSON-looking first token is reasoning until CLOSE.
             if isinstance(prompt, PromptText):

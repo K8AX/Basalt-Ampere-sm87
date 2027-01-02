@@ -100,8 +100,9 @@ Flow SessionRequest::prepare_image() {
         if (!manifest) std::rewind(ef);
     }
     const int64_t vpad = runtime_.o.video_pad_id;
+    const int64_t apad = runtime_.o.audio_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
-    const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
+    const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad) || (apad >= 0 && id == apad); };
     MediaHead head;   // of the picture or video the next record belongs to; a bare record has none
     int part = 0, item = -1;
     for (int64_t i = 0; bad.empty() && i < n;) {
@@ -147,6 +148,9 @@ Flow SessionRequest::prepare_image() {
         }
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
+        if (hdr[1] != run)
+            basalt::log::info("basalt serve", "media mismatch: record rows %d, pad run %lld at %lld",
+                              (int) hdr[1], (long long) run, (long long) i);
         if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
         b.at = i;
         if (head.parts > 0) b.hash = fnv1a(&part, sizeof part, head.id);
@@ -172,6 +176,15 @@ Flow SessionRequest::prepare_image() {
     }
     if (bad.empty() && (part != head.parts || std::fgetc(ef) != EOF))
         bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
+    if (!bad.empty()) {
+        long long pads = 0, audio = 0;
+        for (int64_t k = 0; k < n; ++k) {
+            pads += is_pad(ids[(size_t) k]) ? 1 : 0;
+            audio += ids[(size_t) k] == runtime_.o.audio_pad_id ? 1 : 0;
+        }
+        basalt::log::info("basalt serve", "media check '%s': n %lld, audio_pad_id %lld, audio pads %lld, all pads %lld, blocks %zu, record %d of %d",
+                          bad.c_str(), (long long) n, (long long) runtime_.o.audio_pad_id, audio, pads, blocks_.size(), part, (int) head.parts);
+    }
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (bad.empty() && std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.rows; })) {

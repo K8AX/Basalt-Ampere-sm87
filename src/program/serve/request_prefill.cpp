@@ -95,7 +95,7 @@ Flow Request::read_prompt() {
     media_at = -1;
     media_prefix_at = -1;
     const auto is_pad = [&](int64_t id) {
-        return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
+        return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id) || (runtime_.o.audio_pad_id >= 0 && id == runtime_.o.audio_pad_id);
     };
     if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
         int64_t end = runtime_.req_imgs.back().start;
@@ -114,7 +114,7 @@ Flow Request::read_prompt() {
     stride_at.clear();
     if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
-        const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
+        const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id, runtime_.o.audio_pad_id);
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }

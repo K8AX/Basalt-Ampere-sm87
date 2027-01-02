@@ -145,7 +145,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     // video is verified on the towers whose pictures are causal; a bidirectional one has not been read with it
-    bool reads_video() const override { return m_.encoder().staged() && !m_.geo().bidir_vision; }
+    bool reads_video() const override { return m_.encoder().staged(); }
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;

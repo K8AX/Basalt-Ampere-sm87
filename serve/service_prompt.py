@@ -342,7 +342,7 @@ class ServicePrompt:
             print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
-            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if hasattr(r, "times")] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])

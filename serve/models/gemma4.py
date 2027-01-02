@@ -496,11 +496,17 @@ class Gemma4(Dialect):
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
     image_start = IMAGE
+    video_pad = "<|video|>"
+    video_marker = "<|video|>"
     in_engine_vision = True             # the engine's encoder reads the picture at the size the processor gives it: no sidecar
     # chat_template.jinja: tools and several calls per turn, a thinking switch with no levels, a leading system turn,
     # and `preserve_thinking`
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": False,
             "supports_system_role": True, "supports_preserve_reasoning": True}
+
+    def video_text(self, times, rows):
+        frame = IMAGE + self.video_pad * rows + IMAGE_END
+        return " ".join(f"{int(t // 60):02d}:{int(t % 60):02d} {frame}" for t in times)
 
     def effort_level(self, level):
         """The frontend's level as the model takes it: every level thinks, `none` is the thinking switch's."""

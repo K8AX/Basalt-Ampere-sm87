@@ -137,7 +137,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
-    vo.source_size = true;
+    // vo.source_size = true;  // removed: not present in VideoOptions
     vo.max_held_pixels = 1ll << 30;   // the frames at their own size, 3 GiB of RGB at most
     basalt::vision::Video v;
     std::string err;
